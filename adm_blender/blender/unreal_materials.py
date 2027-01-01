@@ -1,5 +1,6 @@
-"""Texture discovery and PBR material assembly for Unreal FBX intake."""
+"""Texture discovery and PBR material assembly for model intake."""
 
+import math
 import os
 import re
 
@@ -57,7 +58,7 @@ def detect_material(material_name, model_name, files, referenced=(), single_mate
     Returns {"set": name or None, "maps": {channel: path}, "layouts": {channel: layout},
     "ambiguous": [str], "missing": [channel]}.
     """
-    sets, _unknown = rules.collect_texture_sets(files, extra_layouts)
+    sets, unknown = rules.collect_texture_sets(files, extra_layouts)
     refs = {os.path.normcase(p) for p in referenced}
     ref_sets = set()
     for path in referenced:
@@ -70,9 +71,20 @@ def detect_material(material_name, model_name, files, referenced=(), single_mate
         if candidates:
             result["ambiguous"].append(f"texture sets {', '.join(candidates)} fit material '{material_name}' "
                                        "equally well; choose manually")
+        names = {rules.name_key(material_name)} | ({rules.name_key(model_name)} if single_material else set())
+        linked = [p for p in unknown if os.path.normcase(p) in refs]
+        plain = linked if len(linked) == 1 else [
+            p for p in unknown if rules.name_key(os.path.splitext(os.path.basename(p))[0]) in names - {""}]
+        if plain and not candidates:  # chair.obj + chair.png
+            path, _ambiguous = rules.pick_file(plain, refs)
+            result.update(set=os.path.splitext(os.path.basename(path))[0], maps={"BASE": path})
+            return result
         result["missing"] = ["BASE"]
         return result
-    entry = sets[key]
+    return _set_maps(sets[key], refs, result)
+
+
+def _set_maps(entry, refs, result):
     result["set"] = entry.name
     packed = sorted((layout, paths) for (kind, layout), paths in entry.maps.items() if kind == "PACKED")
     for (kind, _layout), paths in sorted(entry.maps.items(), key=lambda kv: (kv[0][0], str(kv[0][1]))):
@@ -96,6 +108,108 @@ def detect_material(material_name, model_name, files, referenced=(), single_mate
     if not ({"ORM", "PACKED"} & set(result["maps"])):
         result["missing"] += [c for c in ("ROUGHNESS", "METALLIC") if c not in result["maps"]]
     return result
+
+
+def maps_for_texture(path, extra_layouts=None):
+    """Every map belonging to the texture set of one picked file, as detect_material() returns it."""
+    path = os.path.abspath(path)
+    result = {"set": None, "maps": {}, "layouts": {}, "ambiguous": [], "missing": []}
+    info = rules.classify_texture(path, extra_layouts)
+    if info is None:
+        result.update(set=os.path.splitext(os.path.basename(path))[0], maps={"BASE": path})
+        return result
+    files = list_textures([os.path.dirname(path)], 0)
+    sets, _unknown = rules.collect_texture_sets(files, extra_layouts)
+    return _set_maps(sets[info[0].lower()], {os.path.normcase(path)}, result)
+
+
+def working_images(material):
+    """Images in an imported material that can really be used."""
+    if material.node_tree is None:
+        return []
+    return [n.image for n in material.node_tree.nodes if n.type == "TEX_IMAGE" and not _broken(n.image)]
+
+
+def _broken(image):
+    return image is None or (image.packed_file is None and (
+        image.size[0] == 0 or not os.path.isfile(bpy.path.abspath(image.filepath))))
+
+
+# --------------------------------------------------------------------------------------------------
+# normal map convention
+# --------------------------------------------------------------------------------------------------
+_CERTAIN = 0.05
+_scores = {}
+
+
+def _correlation(a, b):
+    return float((a * b).sum() / max(float((a * a).sum() * (b * b).sum()), 1e-12) ** 0.5)
+
+
+def _reduced(path, size):
+    image = _load(path, True)
+    try:
+        rgb = _pixels(image)[..., :3]
+    finally:
+        bpy.data.images.remove(image)
+    step = max(1, min(rgb.shape[:2]) // size)
+    height, width = (n // step for n in rgb.shape[:2])
+    return rgb[:height * step, :width * step].reshape(height, step, width, step, 3).mean((1, 3))
+
+
+def _normal_score(path, base):
+    """> 0 for OpenGL (+Y up), < 0 for DirectX normal maps; near 0 when the image does not tell.
+
+    Two independent signs are added: a surface's slopes must be integrable (dp/dy == dq/dx), and baked
+    base colours darken cavities, so brightness follows both slopes with the same sign.
+    """
+    normal = _reduced(path, 512) * 2.0 - 1.0
+    if min(normal.shape[:2]) < 16:
+        return 0.0
+    z = np.maximum(normal[..., 2], 0.3)
+    p, q = normal[..., 0] / z, normal[..., 1] / z
+    dp, dq = p[2:, 1:-1] - p[:-2, 1:-1], q[1:-1, 2:] - q[1:-1, :-2]
+    usable = (normal[1:-1, 1:-1, 2] > 0.3) & (np.abs(dp) < 1.0) & (np.abs(dq) < 1.0)
+    score = _correlation(dp[usable], dq[usable])
+    if base:
+        light = _reduced(base, 512).mean(axis=2)
+        if light.shape == normal.shape[:2]:
+            gx, gy = light[1:-1, 2:] - light[1:-1, :-2], light[2:, 1:-1] - light[:-2, 1:-1]
+            usable = (normal[1:-1, 1:-1, 2] > 0.3) & (np.abs(gx) < 0.15) & (np.abs(gy) < 0.15)
+            cx = _correlation(normal[1:-1, 1:-1, 0][usable], gx[usable])
+            cy = _correlation(normal[1:-1, 1:-1, 1][usable], gy[usable])
+            score += math.copysign(abs(cx * cy) ** 0.5, cx * cy)
+    return score
+
+
+def _score(path, base):
+    key = (os.path.normcase(path), os.path.getmtime(path), base and os.path.normcase(base))
+    if key not in _scores:
+        try:
+            _scores[key] = _normal_score(path, base)
+        except (ValueError, RuntimeError, MemoryError):
+            _scores[key] = 0.0
+    return _scores[key]
+
+
+def normal_convention(path, base=None, default="DIRECTX"):
+    """(convention, certain) of a normal map: file name, image content, its folder neighbours, default."""
+    hint = rules.normal_hint(path)
+    if hint:
+        return hint, True
+    score = _score(path, base)
+    if abs(score) < _CERTAIN:
+        sets, _unknown = rules.collect_texture_sets(list_textures([os.path.dirname(path)], 0))
+        votes = []
+        for entry in list(sets.values())[:16]:
+            maps = {kind: paths[0] for (kind, _layout), paths in entry.maps.items()}
+            if "NORMAL" in maps:
+                votes.append(_score(maps["NORMAL"], maps.get("BASE")))
+        clear = [v for v in votes if abs(v) >= _CERTAIN]
+        if len(clear) < 2 or len({v > 0 for v in clear}) > 1:
+            return default, False
+        score = clear[0]
+    return ("OPENGL" if score > 0 else "DIRECTX"), True
 
 
 # --------------------------------------------------------------------------------------------------
@@ -308,7 +422,7 @@ def build_material(material, maps, layouts=None, *, directx=True, cache=None):
 
 
 def drop_broken_images(material):
-    """Remove FBX texture nodes whose file does not exist (they would break the export)."""
+    """Remove imported texture nodes whose file does not exist (they would break the export)."""
     if material.node_tree is None:
         return []
     removed = []
@@ -316,8 +430,7 @@ def drop_broken_images(material):
         if node.type != "TEX_IMAGE":
             continue
         image = node.image
-        if image is None or (image.packed_file is None and (image.size[0] == 0
-                             or not os.path.isfile(bpy.path.abspath(image.filepath)))):
+        if _broken(image):
             removed.append(image.name if image else node.name)
             material.node_tree.nodes.remove(node)
     return removed

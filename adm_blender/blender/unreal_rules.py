@@ -1,4 +1,4 @@
-"""Naming rules for Unreal FBX intake (textures, bones, animations). No bpy dependency."""
+"""Naming rules for model intake (textures, bones, animations). No bpy dependency."""
 
 import os
 import re
@@ -8,14 +8,21 @@ IMAGE_EXTENSIONS = (".png", ".tga", ".tif", ".tiff", ".jpg", ".jpeg", ".bmp", ".
 # suffix -> map kind
 SINGLE_SUFFIXES = {
     "basecolor": "BASE", "base_color": "BASE", "bc": "BASE", "albedo": "BASE", "diffuse": "BASE",
-    "diff": "BASE", "d": "BASE", "color": "BASE", "col": "BASE",
-    "normal": "NORMAL", "n": "NORMAL", "nrm": "NORMAL",
+    "diff": "BASE", "d": "BASE", "color": "BASE", "col": "BASE", "base": "BASE", "basecolour": "BASE",
+    "colour": "BASE", "albedotransparency": "BASE",
+    "normal": "NORMAL", "n": "NORMAL", "nrm": "NORMAL", "nor": "NORMAL", "norm": "NORMAL",
+    "normals": "NORMAL", "normalmap": "NORMAL", "normal_map": "NORMAL",
     "roughness": "ROUGHNESS", "rough": "ROUGHNESS", "rgh": "ROUGHNESS",
     "metallic": "METALLIC", "metalness": "METALLIC", "metal": "METALLIC", "mtl": "METALLIC",
     "ao": "AO", "occlusion": "AO", "ambientocclusion": "AO",
     "emissive": "EMISSIVE", "emission": "EMISSIVE", "emit": "EMISSIVE", "e": "EMISSIVE",
     "opacity": "OPACITY", "opc": "OPACITY", "alpha": "OPACITY",
 }
+_NORMAL_HINTS = {"gl": "OPENGL", "ogl": "OPENGL", "opengl": "OPENGL", "dx": "DIRECTX", "directx": "DIRECTX"}
+for _name in ("normal", "nor", "nrm", "n"):
+    for _hint in _NORMAL_HINTS:
+        SINGLE_SUFFIXES[f"{_name}_{_hint}"] = SINGLE_SUFFIXES[f"{_name}{_hint}"] = "NORMAL"
+TEXTURE_FOLDERS = ("texture", "textures", "tex", "materials", "material", "maps", "images", "skins")
 # Channel order (R, G, B) of the common packed layouts.
 DEFAULT_PACKED_LAYOUTS = {
     "orm": ("AO", "ROUGHNESS", "METALLIC"),
@@ -70,6 +77,8 @@ def classify_texture(path, extra_layouts=None):
     parts = re.split(r"[_\-\s]+", stem)
     if len(parts) > 1 and parts[0].lower() == "t":
         parts = parts[1:]
+    while len(parts) > 2 and re.fullmatch(r"\d{1,2}k", parts[-1], re.IGNORECASE):  # wood_diff_2k
+        parts = parts[:-1]
     layouts = dict(DEFAULT_PACKED_LAYOUTS)
     for key, value in (extra_layouts or {}).items():
         layouts[key.lower()] = parse_layout(value)
@@ -83,6 +92,13 @@ def classify_texture(path, extra_layouts=None):
         if suffix in SINGLE_SUFFIXES:
             return name, SINGLE_SUFFIXES[suffix], None
     return None
+
+
+def normal_hint(path):
+    """'OPENGL' or 'DIRECTX' when the file name says so (Wood_NormalGL.png), otherwise None."""
+    stem = os.path.splitext(os.path.basename(path))[0].lower()
+    match = re.search(r"(?:^|[_\-\s])(?:normal|nor|nrm|n)[_\-\s]?(gl|ogl|opengl|dx|directx)(?:[_\-\s]\d{1,2}k)?$", stem)
+    return _NORMAL_HINTS[match[1]] if match else None
 
 
 def match_score(set_name, target_name):
@@ -134,7 +150,9 @@ def collect_texture_sets(files, extra_layouts=None):
 
 
 def pick_file(paths, referenced=()):
-    """Prefer an FBX-referenced file, then lossless formats; returns (path, ambiguous)."""
+    """Prefer a file referenced by the model, then OpenGL normals and lossless formats; (path, ambiguous)."""
+    if len({normal_hint(p) for p in paths}) > 1:  # the same map in both conventions
+        paths = [p for p in paths if normal_hint(p) == "OPENGL"] or paths
     refs = [p for p in paths if os.path.normcase(p) in referenced]
     if len(refs) == 1:
         return refs[0], False
@@ -241,3 +259,16 @@ def match_animation(anim_stem, model_stems):
         if remaining == 0:
             break
     return best, words[consumed:].strip("_- ") or "clip"
+
+
+_GENERIC_TAKE = re.compile(r"^(take|mixamo|unreal|scene|default|action|animation|anim|armature)[\s_.\-]*(take|com)?"
+                           r"[\s_.\-]*\d*$", re.IGNORECASE)
+
+
+def take_name(action_name):
+    """Readable clip name of an imported action ('Armature|Walk|BaseLayer' -> 'Walk'); '' for generic names."""
+    parts = [p for p in action_name.split("|") if p]
+    if len(parts) >= 3:
+        parts = parts[1:-1]
+    name = re.sub(r"\.\d{3}$", "", parts[-1]) if parts else ""
+    return "" if _GENERIC_TAKE.match(name) else name

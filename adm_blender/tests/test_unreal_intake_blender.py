@@ -1,4 +1,4 @@
-"""Blender integration test for the Unreal FBX -> ADM intake on a synthetic UE5 character."""
+"""Blender integration test for the guided model import, mainly on a synthetic UE5 character."""
 
 import hashlib
 import json
@@ -12,9 +12,11 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, REPO)
 
 import bpy  # noqa: E402
+import numpy as np  # noqa: E402
 from mathutils import Matrix, Vector  # noqa: E402
 
 import adm_blender  # noqa: E402
+from adm_blender.blender import import_advice as advice, import_wizard  # noqa: E402
 from adm_blender.blender import unreal_cli, unreal_intake as intake, unreal_rules as rules  # noqa: E402
 from adm_blender.blender.import_adm import import_model  # noqa: E402
 from adm_blender.core.buffers import read_accessor_np  # noqa: E402
@@ -408,6 +410,8 @@ def test_batch(directory, output):
     bpy.context.view_layer.update()
     check(len(arm.data.bones) == 89 and arm.data.adm.profile_id == "humanoid.vrm1", "round-trip skeleton")
     check((arm.matrix_world @ arm.data.bones["hand_l"].head_local).x < -0.6, "round-trip T-pose")
+    check(all(b.length < 0.101 for b in arm.data.bones if b.name.startswith("ik_")),
+          "IK helper bones are drawn short instead of across the character")
     rest = evaluated(mesh)
     arm.data.pose_position = "REST"
     bpy.context.view_layer.update()
@@ -447,7 +451,7 @@ def test_overrides_and_packing(directory, output):
     check(not validate_file(os.path.join(output, "crate_override.adm")).errors, "override export is valid")
 
 
-def test_cli_and_wizard(directory, output):
+def test_cli(directory, output):
     code = unreal_cli.main(["--input", os.path.join(directory, "SKM_Hero.fbx"), "--output", output,
                             "--dry-run", "--pose", "tpose"])
     check(code == 0 and not os.path.isdir(output), "CLI dry run succeeds without writing")
@@ -455,40 +459,271 @@ def test_cli_and_wizard(directory, output):
           "CLI reports failed assets")
     check(unreal_cli.main(["--output", output]) == 2, "CLI rejects missing arguments")
 
+
+def advice_of(state, name):
+    return json.loads(state.assets[name].advice)
+
+
+def select(state, name):
+    state.asset_index = state.assets.find(name)
+
+
+def choose(directory, *names):
+    """What the file browser does after the user picked files, or a folder when no name is given."""
+    if not names:
+        return bpy.ops.adm.import_folder(directory=directory)
+    return bpy.ops.adm.import_files(directory=directory, files=[{"name": n} for n in names])
+
+
+def test_guided_unreal(directory):
+    """The whole path of a user who only picks a folder and presses Convert."""
     reset_scene()
-    state = bpy.context.scene.adm_unreal
-    item = state.sources.add()
-    item.path = directory
-    check(bpy.ops.adm.unreal_analyze() == {"FINISHED"}, "wizard analysis")
-    assets = {a.stem: a for a in state.assets}
-    check(assets["SKM_Hero"].kind == "MODEL" and "1 animation" in assets["SKM_Hero"].details
-          and assets["A_Hero_Walk"].kind == "ANIMATION" and assets["SM_Broken"].kind == "ERROR",
-          "wizard lists models, animations and errors")
-    check(assets["SM_Crate"].status == "REVIEW", "ambiguous textures flagged for review")
-    wood = next(m for m in state.materials if m.name == "M_Wood")
-    check(bool(wood.base) and "several" in wood.note, "detected textures are editable")
-    wood.base = os.path.join(directory, "props", "T_Wood_Albedo.png")
-    state.assets["SKM_Hero"].pose = "TPOSE"
-    state.output_dir = output
-    check(bpy.ops.adm.unreal_validate() == {"FINISHED"}, "wizard validation")
+    state = bpy.context.scene.adm_import
+    source, before = digests(directory), datablock_counts()
+    check(choose(directory) == {"FINISHED"}, "choosing a folder analyses it at once")
+    output = os.path.normpath(state.output_dir)
+    check(output == os.path.normpath(directory) + "_ADM", "output folder is set next to the source")
+    states = {a.name: a.state for a in state.assets}
+    check(states == {"SKM_Hero": "READY", "A_Hero_Walk": "READY", "SM_Crate": "CHECK", "SM_Broken": "BLOCKED"},
+          f"every file is rated ({states})")
+    check(state.assets[state.asset_index].state != "READY", "the first problem is selected")
+    hero = advice_of(state, "SKM_Hero")
+    check("1 animation added: walk" in " ".join(hero["plan"]) and "T-pose" in " ".join(hero["plan"]),
+          "the plan names the animation and the pose change")
+    check("SKM_Hero" in advice_of(state, "A_Hero_Walk")["plan"][0], "animation tells its model")
+    issues = advice_of(state, "SM_Crate")["issues"]
+    check([i["material"] for i in issues] == ["M_Wood", "M_Metal"] and all(i["fix"] == "PICK_TEXTURE" for i in issues),
+          "unclear and missing textures offer a fix")
+    check("damaged" in advice_of(state, "SM_Broken")["issues"][0]["text"], "broken file is explained")
+
+    select(state, "SM_Crate")
+    wood = os.path.join(directory, "props", "T_Wood_Albedo.png")
+    for material in ("M_Wood", "M_Metal"):
+        check(bpy.ops.adm.import_pick_texture(filepath=wood, material=material) == {"FINISHED"}, f"{material} picked")
+    check(state.assets["SM_Crate"].state == "READY", "picking textures resolves the problems")
+    check(next(m for m in state.materials if m.name == "M_Wood").packed.endswith("T_Wood_RMA.png"),
+          "the rest of the texture set is filled in")
+    bpy.ops.adm.import_analyze()
+    check(state.assets["SM_Crate"].state == "READY", "choices survive looking again")
+
+    select(state, "SKM_Hero")
+    bpy.ops.adm.import_fix(fix="KEEP_POSE")
+    check("stay down" in " ".join(advice_of(state, "SKM_Hero")["plan"]), "pose button changes the plan")
+    bpy.ops.adm.import_fix(fix="TPOSE")
+    check(bpy.ops.adm.import_convert(dry_run=True) == {"FINISHED"} and not os.path.isdir(output),
+          "test run writes nothing")
+    bpy.ops.adm.import_back()
+    check(bpy.ops.adm.import_convert() == {"FINISHED"}, "conversion")
     report = json.loads(state.report)
-    statuses = {os.path.basename(a["source"]): a for a in report["assets"]}
-    check(statuses["SKM_Hero.fbx"]["skeletons"][0]["profile"] == "humanoid.vrm1", "per-asset override applied")
-    check(not os.path.isdir(output), "validation writes nothing")
-    check(bpy.ops.adm.unreal_export() == {"FINISHED"}, "wizard export")
-    check(os.path.isfile(os.path.join(output, "SKM_Hero.adm"))
-          and os.path.isfile(os.path.join(output, "props", "SM_Crate.adm")), "wizard outputs")
-    state.asset_index = [a.stem for a in state.assets].index("SKM_Hero")
-    count = len(bpy.data.objects)
-    check(bpy.ops.adm.unreal_review_import() == {"FINISHED"} and len(bpy.data.objects) > count,
-          "model imported for review")
-    check(bpy.context.active_object.adm.adm_type == "MODEL", "review selects the ADM model root")
+    statuses = {os.path.basename(a["source"]): a["status"] for a in report["assets"]}
+    check(statuses == {"SKM_Hero.fbx": "OK", "SM_Crate.fbx": "OK"}, "unreadable files are left out")
+    check(read_clips(os.path.join(output, "SKM_Hero.adm_anim"))[0]["id"] == "walk", "animation library written")
+    check(digests(directory) == source and datablock_counts() == before, "sources and scene are unchanged")
+    select(state, "SKM_Hero")
+    check(bpy.ops.adm.import_show() == {"FINISHED"} and any(o.type == "ARMATURE" for o in bpy.data.objects),
+          "the result opens in the scene")
+    reset_scene()
+    check(bpy.ops.adm.import_preview() == {"FINISHED"} and bpy.context.active_object.adm.adm_type == "MODEL",
+          "the model can be opened without saving")
+    bpy.ops.adm.import_back()
+    check(state.existing == 2, "earlier results are announced")
+    bpy.ops.adm.import_reset()
+    check(not state.assets and not state.output_dir, "start over")
+
+
+def relief_png(path, opengl, size=64):
+    """Normal map of bumps lit by their own height in the matching base colour."""
+    ys, xs = np.mgrid[0:size, 0:size] / size * 4 * math.pi
+    height = np.sin(xs) * np.sin(ys)
+    normal = np.dstack([-np.cos(xs) * np.sin(ys), -np.sin(xs) * np.cos(ys), np.ones_like(xs) * 1.5])
+    normal /= np.linalg.norm(normal, axis=2, keepdims=True)
+    if not opengl:
+        normal[..., 1] *= -1
+    for name, rgb in ((path, normal * 0.5 + 0.5), (path.replace("_N.", "_BC."), np.dstack([height * 0.4 + 0.5] * 3))):
+        image = bpy.data.images.new("relief", size, size, alpha=True)
+        image.pixels.foreach_set(np.dstack([rgb, np.ones((size, size))]).astype(np.float32).ravel())
+        image.filepath_raw, image.file_format = name, "PNG"
+        image.save()
+        bpy.data.images.remove(image)
+
+
+def cube(name, size, material=True, image=None):
+    bpy.ops.mesh.primitive_cube_add(size=size)
+    obj = bpy.context.active_object
+    obj.name = obj.data.name = name
+    if material:
+        mat = bpy.data.materials.new("M_" + name)
+        mat.use_nodes = True
+        obj.data.materials.append(mat)
+        if image:
+            node = mat.node_tree.nodes.new("ShaderNodeTexImage")
+            node.image = bpy.data.images.load(image)
+            bsdf = next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+            mat.node_tree.links.new(node.outputs["Color"], bsdf.inputs["Base Color"])
+    return obj
+
+
+def make_mixed(directory):
+    """One prop in every readable format, plus the usual surprises of a download folder."""
+    reset_scene()
+    for folder in ("a", "b", "textures", "elsewhere"):
+        os.makedirs(os.path.join(directory, folder))
+    chest = os.path.join(directory, "elsewhere", "chest.png")
+    save_png(chest, (0.7, 0.5, 0.1, 1.0))
+
+    cube("Chest", 1.0, image=chest)
+    bpy.ops.export_scene.gltf(filepath=os.path.join(directory, "chest.glb"), use_selection=True)
+    bpy.ops.wm.usd_export(filepath=os.path.join(directory, "usd_chest.usdc"), selected_objects_only=True)
+    reset_scene()
+    chair = cube("chair", 1.0)
+    bpy.ops.wm.obj_export(filepath=os.path.join(directory, "chair.obj"), export_selected_objects=True,
+                          export_materials=False)
+    save_png(os.path.join(directory, "textures", "chair.png"), (0.1, 0.5, 0.2, 1.0))
+    export_fbx(os.path.join(directory, "a", "lamp.fbx"), [chair])
+    export_fbx(os.path.join(directory, "b", "lamp.fbx"), [chair])
+    bpy.ops.export_scene.gltf(filepath=os.path.join(directory, "b", "lamp.glb"), use_selection=True)
+    reset_scene()
+    cube("statue", 1500.0, material=False)
+    bpy.ops.wm.stl_export(filepath=os.path.join(directory, "statue.stl"), export_selected_objects=True)
+    bpy.ops.wm.ply_export(filepath=os.path.join(directory, "scan.ply"), export_selected_objects=True)
+    reset_scene()
+    for kind, opengl in (("gl", True), ("dx", False)):
+        export_fbx(os.path.join(directory, f"wall_{kind}.fbx"), [cube(f"wall_{kind}", 1.0)])
+        relief_png(os.path.join(directory, f"T_wall_{kind}_N.png"), opengl)
+        reset_scene()
+    for name in ("hero.uasset", "pack.zip", "readme.txt"):
+        with open(os.path.join(directory, name), "wb") as fh:
+            fh.write(b"x")
+
+
+def add_two_takes(directory):
+    """A GLB with a two-bone rig, a skinned mesh and two named animations."""
+    reset_scene()
+    data = bpy.data.armatures.new("Rig")
+    arm = bpy.data.objects.new("Rig", data)
+    bpy.context.scene.collection.objects.link(arm)
+    bpy.context.view_layer.objects.active = arm
+    bpy.ops.object.mode_set(mode="EDIT")
+    base, lid = data.edit_bones.new("base"), data.edit_bones.new("lid")
+    base.head, base.tail, lid.head, lid.tail = (0, 0, 0), (0, 0, 1), (0, 0, 1), (0, 0, 2)
+    lid.parent = base
+    bpy.ops.object.mode_set(mode="OBJECT")
+    mesh = cube("box", 1.0)
+    mesh.vertex_groups.new(name="lid").add(range(8), 1.0, "REPLACE")
+    mesh.parent = arm
+    mesh.modifiers.new("Armature", "ARMATURE").object = arm
+    arm.animation_data_create()
+    for name, angle in (("Open", 1.2), ("Shake", 0.3)):
+        action = bpy.data.actions.new(name)
+        arm.animation_data.action = action
+        pb = arm.pose.bones["lid"]
+        pb.rotation_mode = "QUATERNION"
+        for frame, value in ((1, 0.0), (10, angle)):
+            pb.rotation_quaternion = Matrix.Rotation(value, 4, "X").to_quaternion()
+            pb.keyframe_insert("rotation_quaternion", frame=frame)
+        track = arm.animation_data.nla_tracks.new()
+        track.name = name
+        track.strips.new(name, 1, action)
+        arm.animation_data.action = None
+    arm.select_set(True)
+    mesh.select_set(True)
+    bpy.ops.export_scene.gltf(filepath=os.path.join(directory, "box.glb"), use_selection=True,
+                              export_animation_mode="NLA_TRACKS")
+    reset_scene()
+
+
+def test_guided_any_format(directory):
+    make_mixed(directory)
+    add_two_takes(directory)
+    source = digests(directory)
+    state = bpy.context.scene.adm_import
+    check(choose(directory) == {"FINISHED"}, "mixed folder is analysed")
+    for asset in state.assets:
+        print("   ", asset.state, asset.name, json.loads(asset.advice)["title"], asset.error)
+    notes = json.loads(state.notes)
+    check(len(notes) == 3 and "Unreal Editor" in notes[0][1] and "Unpack" in notes[1][1] and "1 file" in notes[2][0],
+          "unreadable files and duplicates are explained")
+    names = {a.name for a in state.assets}
+    check({"chest", "chair", "statue", "scan", "usd_chest", "lamp", "lamp (b)"} <= names,
+          "every format is listed, equal names stay apart")
+    check(all(a.state != "BLOCKED" for a in state.assets), "every format is readable")
+    check("textures stored in the file" in " ".join(advice_of(state, "chest")["plan"]), "embedded textures are kept")
+    check(next(m for m in state.materials if m.asset == state.assets["chair"].path).base.endswith("chair.png"),
+          "texture in a neighbouring folder is found")
+    check("unit mistake" in " ".join(advice_of(state, "statue")["plan"]), "wrong units are corrected and explained")
+    check("2 animations" in " ".join(advice_of(state, "box")["plan"]), "both animations of one file are found")
+    conventions = {k: json.loads(state.assets[k].info)["materials"]["M_" + k]["normal"]["convention"]
+                   for k in ("wall_gl", "wall_dx")}
+    check(conventions == {"wall_gl": "OPENGL", "wall_dx": "DIRECTX"}, f"normal map type is recognised {conventions}")
+
+    check(bpy.ops.adm.import_convert() == {"FINISHED"}, "mixed folder is converted")
+    report = json.loads(state.report)
+    for asset in report["assets"]:
+        check(asset["status"] == "OK", f"{os.path.basename(asset['source'])} {asset['errors']}")
+    output = os.path.normpath(state.output_dir)
+    for asset in state.assets:
+        check(not validate_file(asset.output).errors, f"{asset.name} is a valid ADM model")
+    check(len(validate_file(os.path.join(output, "chest.adm")).doc.get("images", [])) == 1, "embedded texture exported")
+    clips = [c["id"] for c in read_clips(os.path.join(output, "box.adm_anim"))]
+    check(sorted(clips) == ["open", "shake"], f"animations keep their names ({clips})")
+    statue = next(a for a in report["assets"] if a["source"].endswith("statue.stl"))
+    check(abs(statue["height_m"] - 15.0) < 0.01, "corrected size is exported")
+    check(digests(directory) == source, "source files are untouched")
+    bpy.ops.adm.import_reset()
+
+
+def test_guided_problems(directory):
+    """Situations an inexperienced user gets into."""
+    state = bpy.context.scene.adm_import
+    choose(directory, "A_Hero_Walk.fbx")
+    only = advice_of(state, "A_Hero_Walk")
+    check(only["state"] == "BLOCKED" and only["issues"][0]["fix"] == "ADD_FILES", "lone animation asks for its model")
+    try:
+        bpy.ops.adm.import_convert()
+        raise AssertionError("conversion without a model must be refused")
+    except RuntimeError as exc:
+        check("Nothing to convert" in str(exc), "nothing to convert is reported")
+    choose(directory, "SKM_Hero.fbx")
+    check([a.state for a in state.assets] == ["READY", "READY"], "adding the model resolves it")
+    bpy.ops.adm.import_reset()
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
+        import shutil
+        models, textures = os.path.join(work, "models"), os.path.join(work, "far", "away")
+        os.makedirs(models)
+        os.makedirs(textures)
+        shutil.copy(os.path.join(directory, "SKM_Hero.fbx"), models)
+        choose(models, "SKM_Hero.fbx")
+        check(state.assets[0].state == "CHECK", "missing textures are pointed out")
+        for name in ("BC", "N", "ORM"):
+            shutil.copy(os.path.join(directory, f"T_Hero_{name}.png"), textures)
+        bpy.ops.adm.import_texture_folder(directory=textures)
+        check(state.assets[0].state == "READY" and state.materials[0].orm, "searching another folder finds them")
+
+        # Stopping: the generator is closed between two files.
+        before = datablock_counts()
+        steps = import_wizard._conversion(bpy.context, True)
+        next(steps)
+        steps.close()
+        check(datablock_counts() == before and not state.report, "stopping leaves the scene unchanged")
+        bpy.ops.adm.import_reset()
+
+
+def test_advice():
+    info = {"path": "x.fbx", "kind": "MODEL", "skeletons": [], "size": [0.5, 0.5, 200.0], "auto_scale": 1.0,
+            "materials": {}, "has_uv": False}
+    big = advice.describe(info)
+    check(big["state"] == "CHECK" and big["issues"][0]["fix"] == "SCALE_DOWN", "odd size offers a correction")
+    check(advice.describe(info, scale=0.01)["state"] == "READY", "corrected size is accepted")
+    check("Binary" in advice.explain_error("ASCII FBX files are not supported"), "ASCII FBX is explained")
+    check("report" in advice.explain_error("something unknown"), "unknown errors point to the report")
 
 
 def main():
     adm_blender.register()
     try:
         test_rules()
+        test_advice()
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
             source = os.path.join(work, "source")
             os.makedirs(source)
@@ -498,7 +733,12 @@ def main():
             convert(source, truth, "TPOSE")
             test_batch(source, os.path.join(work, "batch"))
             test_overrides_and_packing(source, os.path.join(work, "override"))
-            test_cli_and_wizard(source, os.path.join(work, "cli"))
+            test_cli(source, os.path.join(work, "cli"))
+            test_guided_unreal(source)
+            test_guided_problems(source)
+            mixed = os.path.join(work, "mixed")
+            os.makedirs(mixed)
+            test_guided_any_format(mixed)
     finally:
         adm_blender.unregister()
     print("ALL UNREAL INTAKE TESTS PASSED")

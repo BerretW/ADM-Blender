@@ -1229,6 +1229,7 @@ class ADM_PT_character(bpy.types.Panel):
         layout = self.layout
         layout.label(text="Character authoring tools", icon="ARMATURE_DATA")
         layout.operator("import_scene.adm", text="Import ADM Model", icon="IMPORT")
+        layout.operator("adm.import_open_wizard", text="Import Any Other Model", icon="IMPORT")
 
 
 class ADM_PT_humanoid_wizard(bpy.types.Panel):
