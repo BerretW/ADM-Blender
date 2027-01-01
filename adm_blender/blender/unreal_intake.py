@@ -1,4 +1,4 @@
-"""Unreal Engine FBX -> ADM intake: import, normalize, map, texture, retarget and export.
+"""Model intake (FBX, glTF, OBJ, STL, PLY, USD) -> ADM: import, normalize, map, texture, retarget, export.
 
 Every asset is processed inside a :class:`Transaction`, so a failed (or analysis-only) import leaves the
 Blender file unchanged. Source files are only read; outputs are .adm / .adm_anim / JSON reports.
@@ -7,7 +7,9 @@ Blender file unchanged. Source files are only read; outputs are .adm / .adm_anim
 import json
 import math
 import os
+import re
 import traceback
+from collections import namedtuple
 
 import bpy
 import numpy as np
@@ -27,12 +29,20 @@ from .export_anim import AnimExporter
 REPORT_NAME = "unreal_import_report.json"
 T_LIMIT, A_LIMIT = 20.0, 75.0  # arm angle below horizontal: T <= 20 deg < A <= 75 deg
 ROOT_MOTION_THRESHOLD = 0.05  # metres of horizontal root travel
+HUMAN_HEIGHT = (0.3, 6.0)  # plausible humanoid heights; other sizes are treated as a unit mistake
+
+# preferred first when one folder holds the same model in several formats
+FORMATS = {"FBX": (".fbx",), "GLTF": (".glb", ".gltf"), "USD": (".usdc", ".usdz", ".usd", ".usda"),
+           "OBJ": (".obj",), "PLY": (".ply",), "STL": (".stl",)}
+_FORMAT_OF = {ext: name for name, extensions in FORMATS.items() for ext in extensions}
+UNITLESS = ("OBJ", "PLY", "STL")
 
 DEFAULTS = {
     "pose": "KEEP",  # KEEP | TPOSE
     "facing": "AUTO",  # AUTO | KEEP | ROTATE_180
     "profile": "AUTO",  # AUTO (humanoid.vrm1 when valid) | GENERIC
-    "normal_convention": "DIRECTX",  # DIRECTX | OPENGL
+    "scale": 0.0,  # extra size factor; 0 = automatic correction of unit mistakes
+    "normal_convention": "AUTO",  # AUTO (file name, image content, format) | DIRECTX | OPENGL
     "texture_dirs": [],
     "texture_search_depth": 1,
     "packed_layouts": {},  # suffix -> "R,G,B" channel roles
@@ -43,14 +53,15 @@ DEFAULTS = {
     "chunk_codec": "RAW",
     "animations": True,
     "binding": "AUTO",  # AUTO (exact + semantic for humanoids) | EXACT | SEMANTIC | BOTH
+    "auto_target": False,  # pick a rig for animations that fit several models
     "root_motion": "AUTO",  # AUTO | EXTRACT | IN_PLACE | IGNORE
     "language": "en",
     "overwrite": True,
-    "overrides": {},  # file stem -> any of the settings above, plus "materials" and "anim_target"
+    "overrides": {},  # file path or stem -> any of the settings above, plus "materials" and "anim_target"
 }
 _CHOICES = {
     "pose": ("KEEP", "TPOSE"), "facing": ("AUTO", "KEEP", "ROTATE_180"), "profile": ("AUTO", "GENERIC"),
-    "normal_convention": ("DIRECTX", "OPENGL"), "binding": ("AUTO", "EXACT", "SEMANTIC", "BOTH"),
+    "normal_convention": ("AUTO", "DIRECTX", "OPENGL"), "binding": ("AUTO", "EXACT", "SEMANTIC", "BOTH"),
     "root_motion": ("AUTO", "EXTRACT", "IN_PLACE", "IGNORE"),
     "image_format": ("PRESERVE", "PNG", "AUTO", "KTX2", "DDS"), "chunk_codec": ("RAW", "ZSTD"),
 }
@@ -66,7 +77,7 @@ class Settings:
         for source in (data or {}, kw):
             for key, value in source.items():
                 if key not in DEFAULTS and key not in ("materials", "anim_target"):
-                    raise IntakeError(f"unknown Unreal import setting {key!r}")
+                    raise IntakeError(f"unknown import setting {key!r}")
                 if key in _CHOICES:
                     value = str(value).upper()
                     if value not in _CHOICES[key]:
@@ -79,8 +90,8 @@ class Settings:
     def as_dict(self):
         return dict(self.__dict__)
 
-    def for_asset(self, stem):
-        override = self.overrides.get(stem)
+    def for_asset(self, path):
+        override = self.overrides.get(path) or self.overrides.get(os.path.splitext(os.path.basename(path))[0])
         if not override:
             return self
         data = self.as_dict()
@@ -93,7 +104,7 @@ class Settings:
 # isolation and rollback
 # --------------------------------------------------------------------------------------------------
 _COLLECTIONS = ("objects", "meshes", "armatures", "materials", "images", "textures", "actions",
-                "node_groups", "collections", "cameras", "lights", "curves")
+                "node_groups", "collections", "cameras", "lights", "curves", "worlds")
 
 
 class Transaction:
@@ -105,8 +116,10 @@ class Transaction:
 
     def __enter__(self):
         self.before = {name: {i.as_pointer() for i in getattr(bpy.data, name)} for name in _COLLECTIONS}
-        render = self.context.scene.render
-        self.frame = (self.context.scene.frame_current, render.fps, render.fps_base)
+        scene = self.context.scene
+        self.world = scene.world
+        self.frame = (scene.frame_start, scene.frame_end, scene.frame_current, scene.render.fps,
+                      scene.render.fps_base)
         return self
 
     def keep(self):
@@ -119,7 +132,9 @@ class Transaction:
         if self.context.object is not None and self.context.object.mode != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
         scene = self.context.scene
-        scene.frame_current, scene.render.fps, scene.render.fps_base = self.frame
+        (scene.frame_start, scene.frame_end, scene.frame_current, scene.render.fps,
+         scene.render.fps_base) = self.frame
+        scene.world = self.world
         if not self.kept:
             ids = [i for name in _COLLECTIONS for i in self.created(name)]
             if ids:
@@ -128,7 +143,7 @@ class Transaction:
 
 
 class IsolatedNames:
-    """Temporarily rename existing datablocks so imported names stay exactly as in the FBX."""
+    """Temporarily rename existing datablocks so imported names stay exactly as in the file."""
 
     def __enter__(self):
         self.renamed = []
@@ -153,35 +168,84 @@ class IsolatedNames:
 # --------------------------------------------------------------------------------------------------
 # discovery and import
 # --------------------------------------------------------------------------------------------------
-def discover_fbx(inputs):
-    """[(path, input root)] for files and (recursive) directories, without duplicates."""
-    found, seen = [], set()
+Discovery = namedtuple("Discovery", "files duplicates others")
+
+
+def file_format(path):
+    return _FORMAT_OF.get(os.path.splitext(path)[1].lower())
+
+
+def discover(inputs, formats=None):
+    """Find model files in files and (recursive) directories.
+
+    ``files`` is [(path, input root)]. ``duplicates`` are [(skipped, used instead)] copies of one model in
+    another format; ``others`` are files of the inputs that cannot be read. ``formats`` limits directories.
+    """
+    formats = tuple(formats or FORMATS)
+    candidates, others, seen = [], [], set()
     for item in inputs:
         item = os.path.abspath(item)
         if os.path.isdir(item):
-            paths = [os.path.join(d, n) for d, _s, names in os.walk(item) for n in names
-                     if n.lower().endswith(".fbx")]
             root = item
-        elif os.path.isfile(item) and item.lower().endswith(".fbx"):
-            paths, root = [item], os.path.dirname(item)
+            paths = [os.path.join(d, n) for d, _s, names in os.walk(item) for n in names]
+            others += sorted(p for p in paths if file_format(p) is None)
+            paths = [p for p in paths if file_format(p) in formats]
+        elif os.path.isfile(item):
+            root, paths = os.path.dirname(item), [item]
+            if file_format(item) is None:
+                others.append(item)
+                continue
         else:
-            raise IntakeError(f"not an FBX file or directory: {item}")
+            raise IntakeError(f"file or folder not found: {item}")
         for path in sorted(paths):
             key = os.path.normcase(path)
             if key not in seen:
                 seen.add(key)
-                found.append((path, root))
-    return found
+                candidates.append((path, root))
+    order = [ext for extensions in FORMATS.values() for ext in extensions]
+    best = {}
+    for path, _root in candidates:
+        key = os.path.normcase(os.path.splitext(path)[0])
+        rank = order.index(os.path.splitext(path)[1].lower())
+        if key not in best or rank < best[key][0]:
+            best[key] = (rank, path)
+    files, duplicates = [], []
+    for path, root in candidates:
+        used = best[os.path.normcase(os.path.splitext(path)[0])][1]
+        if used == path:
+            files.append((path, root))
+        else:
+            duplicates.append((path, used))
+    return Discovery(files, duplicates, others)
 
 
-def import_fbx(context, path):
+def import_file(context, path):
+    """Import one model file with the matching Blender importer; returns the new objects."""
     if context.object is not None and context.object.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
+    kind = file_format(path)
+    if kind is None:
+        raise IntakeError(f"unsupported file type: {os.path.basename(path)}")
     before = {o.as_pointer() for o in bpy.data.objects}
-    result = bpy.ops.import_scene.fbx(filepath=path, use_anim=True, ignore_leaf_bones=False,
-                                      automatic_bone_orientation=False)
+    try:
+        if kind == "FBX":
+            result = bpy.ops.import_scene.fbx(filepath=path, use_anim=True, ignore_leaf_bones=False,
+                                              automatic_bone_orientation=False)
+        elif kind == "GLTF":
+            result = bpy.ops.import_scene.gltf(filepath=path, bone_heuristic="BLENDER", disable_bone_shape=True)
+        elif kind == "USD":
+            result = bpy.ops.wm.usd_import(filepath=path, import_cameras=False, import_lights=False,
+                                           create_world_material=False, validate_meshes=True)
+        elif kind == "OBJ":
+            result = bpy.ops.wm.obj_import(filepath=path)
+        elif kind == "PLY":
+            result = bpy.ops.wm.ply_import(filepath=path)
+        else:
+            result = bpy.ops.wm.stl_import(filepath=path)
+    except RuntimeError as exc:
+        raise IntakeError(f"cannot read {kind} file: {str(exc).strip()}") from exc
     if "FINISHED" not in result:
-        raise IntakeError(f"FBX import failed: {path}")
+        raise IntakeError(f"cannot read {kind} file")
     context.view_layer.update()
     return [o for o in bpy.data.objects if o.as_pointer() not in before]
 
@@ -224,8 +288,31 @@ def detect_mirrored(heads, parents, mapping):
     return None
 
 
+def dimensions(meshes):
+    """World-space bounding box size of mesh objects."""
+    points = [m.matrix_world @ Vector(c) for m in meshes for c in m.bound_box]
+    if not points:
+        return Vector()
+    return Vector([max(p[i] for p in points) - min(p[i] for p in points) for i in range(3)])
+
+
+def size_correction(path, size, mapped_roles):
+    """Factor that repairs an obvious unit mistake, otherwise 1."""
+    if max(size) <= 0.0:
+        return 1.0
+    if mapped_roles >= 12:
+        height = max(size)
+        if not HUMAN_HEIGHT[0] <= height <= HUMAN_HEIGHT[1]:
+            for factor in (0.01, 100.0, 0.001, 1000.0, 0.0254, 39.37):
+                if 1.2 <= height * factor <= 2.6:
+                    return factor
+    elif file_format(path) in UNITLESS and max(size) > 100.0:
+        return 0.01
+    return 1.0
+
+
 def normalize_transforms(context, objects, rotation):
-    """Bake FBX unit/axis/facing transforms into the data; objects end with unit scale."""
+    """Bake unit/axis/facing transforms of the file into the data; objects end with unit scale."""
     worlds = {o: rotation @ o.matrix_world for o in objects}
     for obj in objects:
         if obj.animation_data:
@@ -381,6 +468,8 @@ def _display_child(bone):
                  "upperarm_l": "lowerarm_l", "upperarm_r": "lowerarm_r", "lowerarm_l": "hand_l",
                  "lowerarm_r": "hand_r", "thigh_l": "calf_l", "thigh_r": "calf_r", "calf_l": "foot_l",
                  "calf_r": "foot_r", "spine_05": "neck_01"}
+    if bone.name.lower().startswith("ik_"):
+        return None
     children = {c.name.lower(): c for c in bone.children}
     if preferred.get(bone.name.lower()) in children:
         return children[preferred[bone.name.lower()]]
@@ -415,6 +504,8 @@ def apply_display_orientation(context, arm, point_at_children=True):
     bpy.ops.object.mode_set(mode="EDIT")
     for eb in arm.data.edit_bones:
         eb.use_connect = False
+        if point_at_children and eb.parent is not None and eb.name not in plan:
+            eb.length = min(eb.length, 0.1)
     for name, tail in plan.items():
         eb = arm.data.edit_bones[name]
         z = eb.z_axis.copy()
@@ -503,14 +594,50 @@ def texture_directories(path, settings):
     return [os.path.dirname(os.path.abspath(path))] + [os.path.abspath(d) for d in settings.texture_dirs]
 
 
+def nearby_texture_directories(path):
+    """Folders named like texture folders next to the model's folder and one level above."""
+    found, folder = [], os.path.dirname(os.path.abspath(path))
+    for _level in range(2):
+        folder, previous = os.path.dirname(folder), folder
+        if folder == previous:
+            break
+        try:
+            with os.scandir(folder) as entries:
+                found += sorted(e.path for e in entries if e.is_dir() and e.name.lower() in rules.TEXTURE_FOLDERS)
+        except OSError:
+            break
+    return found
+
+
+def resolve_normal(path, found, settings):
+    """Resolved convention of a detected normal map: {"convention", "certain"}."""
+    if settings.normal_convention != "AUTO":
+        return {"convention": settings.normal_convention, "certain": True}
+    default = "DIRECTX" if file_format(path) == "FBX" else "OPENGL"
+    convention, certain = um.normal_convention(found["maps"]["NORMAL"], found["maps"].get("BASE"), default)
+    return {"convention": convention, "certain": certain}
+
+
 def detect_textures(path, materials, settings):
     files = um.list_textures(texture_directories(path, settings), settings.texture_search_depth)
+    nearby = None
     stem = os.path.splitext(os.path.basename(path))[0]
     result = {}
     for material in materials:
-        referenced = um.referenced_images(material, files)
-        found = um.detect_material(material.name, stem, files, referenced, len(materials) == 1,
-                                   settings.packed_layouts)
+        embedded = bool(um.working_images(material))
+        if embedded and file_format(path) != "FBX":
+            found = {"set": None, "maps": {}, "layouts": {}, "ambiguous": [], "missing": []}
+        else:
+            args = (len(materials) == 1, settings.packed_layouts)
+            found = um.detect_material(material.name, stem, files, um.referenced_images(material, files), *args)
+            if not found["maps"] and not found["ambiguous"] and not embedded:
+                if nearby is None:
+                    nearby = um.list_textures(nearby_texture_directories(path), 2)
+                if nearby:
+                    found = um.detect_material(material.name, stem, nearby,
+                                               um.referenced_images(material, nearby), *args)
+            if embedded and not found["maps"]:
+                found["missing"] = []
         override = settings.materials.get(material.name)
         if override is not None:
             maps = {k: v for k, v in found["maps"].items() if k not in override}
@@ -526,16 +653,28 @@ def detect_textures(path, materials, settings):
                     maps[channel] = os.path.abspath(value)
             found.update(maps=maps, layouts=layouts, ambiguous=[],
                          missing=[c for c in found["missing"] if c not in maps])
+        found["embedded"] = embedded and not found["maps"]
+        if "NORMAL" in found["maps"]:
+            found["normal"] = resolve_normal(path, found, settings)
         result[material.name] = found
     return result
 
 
-def build_materials(path, meshes, settings, report):
-    materials = []
+def mesh_materials(path, meshes):
+    """(used materials, whether the file had any); textured meshes without one get a material to fill."""
+    materials = list(dict.fromkeys(s.material for m in meshes for s in m.material_slots if s.material))
+    if materials or not any(m.data.uv_layers for m in meshes):
+        return materials, bool(materials)
+    material = bpy.data.materials.new(os.path.splitext(os.path.basename(path))[0])
+    material.use_nodes = True
     for mesh in meshes:
-        for slot in mesh.material_slots:
-            if slot.material is not None and slot.material not in materials:
-                materials.append(slot.material)
+        mesh.data.materials.clear()
+        mesh.data.materials.append(material)
+    return [material], False
+
+
+def build_materials(path, meshes, settings, report):
+    materials, _had_materials = mesh_materials(path, meshes)
     detected = detect_textures(path, materials, settings)
     cache = um.new_cache()
     strict_problems = []
@@ -545,18 +684,23 @@ def build_materials(path, meshes, settings, report):
             report["warnings"].append(f"material '{material.name}': {text}")
             strict_problems.append(text)
         if not any(m.data.uv_layers for m in meshes if material.name in m.data.materials):
-            report["warnings"].append(f"material '{material.name}': mesh has no UV map, textures are not used")
+            if found["maps"] or found["embedded"]:
+                report["warnings"].append(f"material '{material.name}': mesh has no UV map, textures are not used")
+                for node in [n for n in material.node_tree.nodes if n.type == "TEX_IMAGE"]:
+                    material.node_tree.nodes.remove(node)
             um.drop_broken_images(material)
             continue
         if found["maps"]:
             um.build_material(material, found["maps"], found["layouts"],
-                              directx=settings.normal_convention == "DIRECTX", cache=cache)
+                              directx=found.get("normal", {}).get("convention") == "DIRECTX", cache=cache)
             if "BASE" in found["missing"]:
                 report["warnings"].append(f"material '{material.name}': no base color texture")
+        elif found["embedded"]:
+            um.drop_broken_images(material)
         else:
             um.drop_broken_images(material)
             material.use_backface_culling = True
-            report["warnings"].append(f"material '{material.name}': no matching textures, FBX values kept")
+            report["warnings"].append(f"material '{material.name}': no matching textures, file values kept")
             strict_problems.append(f"no textures for material '{material.name}'")
     if settings.strict_textures and strict_problems:
         raise IntakeError("strict textures: " + "; ".join(strict_problems[:5]))
@@ -577,12 +721,13 @@ def _new_report(path):
 
 
 def convert_model(context, path, settings, report=None):
-    """Import one FBX as an ADM model (inside an existing Transaction)."""
+    """Import one file as an ADM model (inside an existing Transaction)."""
     report = report if report is not None else _new_report(path)
     stem = os.path.splitext(os.path.basename(path))[0]
-    settings = settings.for_asset(stem)
-    objects = import_fbx(context, path)
-    ignored = [o for o in objects if o.type in ("CAMERA", "LIGHT")]
+    settings = settings.for_asset(path)
+    actions = {a.as_pointer() for a in bpy.data.actions}
+    objects = import_file(context, path)
+    ignored = [o for o in objects if o.type not in ("ARMATURE", "MESH", "EMPTY")]
     objects = [o for o in objects if o not in ignored]
     for obj in ignored:
         report["warnings"].append(f"ignored {obj.type.lower()} '{obj.name}'")
@@ -590,20 +735,27 @@ def convert_model(context, path, settings, report=None):
     arms = [o for o in objects if o.type == "ARMATURE"]
     meshes = [o for o in objects if o.type == "MESH"]
     if not meshes:
-        raise IntakeError("no mesh in file (animation-only FBX files are processed as animations)")
+        raise IntakeError("no mesh in file (animation-only files are processed as animations)")
     for arm in arms:
         arm.data.pose_position = "REST"
     context.view_layer.update()
     rotation = Matrix.Identity(4)
-    mirrored = None
+    mirrored, mapping = None, {}
     if arms:
         heads = {n: v for arm in arms for n, v in world_heads(arm).items()}
         parents = {n: p for arm in arms for n, p in _bone_parents(arm).items()}
-        mirrored = detect_mirrored(heads, parents, _roles(list(heads))[1])
+        mapping = _roles(list(heads))[1]
+        mirrored = detect_mirrored(heads, parents, mapping)
     if settings.facing == "ROTATE_180" or (settings.facing == "AUTO" and mirrored):
         rotation = Matrix.Rotation(math.pi, 4, "Z")
     report["rotated_180"] = rotation != Matrix.Identity(4)
-    normalize_transforms(context, objects, rotation)
+    report["scale"] = settings.scale or size_correction(path, dimensions(meshes), len(mapping))
+    correction = Matrix.Scale(report["scale"], 4) @ rotation
+    for arm in arms:
+        arm["adm_unreal_import_matrix"] = [v for row in correction for v in row]
+    normalize_transforms(context, objects, correction)
+    # Clips are baked from the file again; leftovers would also change the names of those actions.
+    bpy.data.batch_remove([a for a in bpy.data.actions if a.as_pointer() not in actions])
     for arm in arms:
         arm.data.pose_position = "POSE"
         for pb in arm.pose.bones:
@@ -626,8 +778,8 @@ def convert_model(context, path, settings, report=None):
         skinned = [m for m in meshes if _skinned(m, arm)]
         report["skeletons"].append(process_skeleton(context, arm, skinned, settings, report))
     report["materials"] = build_materials(path, meshes, settings, report)
-    heights = [(m.matrix_world @ Vector(c)).z for m in meshes for c in m.bound_box]
-    report["height_m"] = round(max(heights) - min(heights), 3) if heights else 0.0
+    report["size_m"] = [round(v, 3) for v in dimensions(meshes)]
+    report["height_m"] = report["size_m"][2]
     return Asset(path, root, arms, meshes, report)
 
 
@@ -697,19 +849,62 @@ def _curves(action, slot, path, count, frames, values):
         curve.update()
 
 
-def bake_animation(context, arm, path, clip_name, settings):
-    """Retarget an FBX animation onto a converted rig of the same skeleton.
+def armature_takes(arm, actions):
+    """[(action, slot)] of the imported actions that animate bones of an armature."""
+    bones = {f'pose.bones["{bpy.utils.escape_identifier(b.name)}"]' for b in arm.data.bones}
+    data = arm.animation_data
+    current = (data.action, data.action_slot) if data and data.action and data.action_slot else None
+    found = []
+    for action in actions:
+        slots = [s for s in action.slots for layer in action.layers for strip in layer.strips
+                 for bag in strip.channelbags
+                 if bag.slot == s and any(c.data_path.rpartition(".")[0] in bones for c in bag.fcurves)]
+        if slots:
+            own = [s for s in slots if current and current == (action, s)] \
+                or [s for s in slots if s.name_display == arm.name] or slots
+            found.append((action, own[0]))
+    return found
+
+
+def _take_key(action_name):
+    """Action name without the armature name, which Blender may make unique ('Armature.001|Walk|Base')."""
+    return re.sub(r"\.\d{3}$", "", action_name.partition("|")[2] or action_name)
+
+
+def _alignment(arm, src_rest, stored, common):
+    """Transform of the animation file's space onto the converted rig: (matrix, scale, rotation, residual)."""
+    target = np.array([stored[n] for n in common])
+    spread = np.linalg.svd(target - target.mean(axis=0), compute_uv=False) if len(common) > 2 else (0.0, 0.0)
+    if len(spread) > 1 and spread[1] > 1e-3 * max(spread[0], 1e-9):
+        return _similarity([src_rest[n].translation for n in common], [stored[n] for n in common])
+    # Too few joints to fit a transform: assume the animation uses the model's units and axes.
+    values = list(arm["adm_unreal_import_matrix"])
+    matrix = Matrix([values[i:i + 4] for i in range(0, 16, 4)])
+    residual = max(((matrix @ src_rest[n].translation) - Vector(stored[n])).length for n in common)
+    return matrix, matrix.to_scale()[0], matrix.to_3x3().normalized(), residual
+
+
+def bake_animation(context, arm, path, clip_name, settings, take=None):
+    """Retarget an animation file onto a converted rig of the same skeleton.
 
     Bone world transforms are matched frame by frame, which preserves the deformation even when the
-    rig was rotated, rescaled or converted to the T reference pose.
+    rig was rotated, rescaled or converted to the T reference pose. ``take`` names one of several
+    animations in the file.
     """
-    with Transaction(context):
-        objects = import_fbx(context, path)
-        sources = [o for o in objects if o.type == "ARMATURE" and o.animation_data and o.animation_data.action]
+    with Transaction(context) as transaction:
+        objects = import_file(context, path)
+        actions = transaction.created("actions")
+        sources = [(rig_compatibility(_bone_parents(o), _bone_parents(arm)), o, t) for o in objects
+                   if o.type == "ARMATURE" for t in [armature_takes(o, actions)] if t]
         if not sources:
             raise IntakeError("no armature animation in file")
-        src = sources[0]
-        source_action = src.animation_data.action
+        _match, src, takes = max(sources, key=lambda item: item[0])
+        source_action, source_slot = next((t for t in takes if take and _take_key(t[0].name) == _take_key(take)),
+                                          takes[0])
+        for track in list(src.animation_data.nla_tracks):
+            src.animation_data.nla_tracks.remove(track)
+        src.animation_data.action = source_action
+        src.animation_data.action_slot = source_slot
         fps = context.scene.render.fps / context.scene.render.fps_base
         start, end = (int(math.floor(source_action.frame_range[0])), int(math.ceil(source_action.frame_range[1])))
         target_parents = _bone_parents(arm)
@@ -720,8 +915,7 @@ def bake_animation(context, arm, path, clip_name, settings):
         common = [n for n in stored if n in src.data.bones]
         context.view_layer.update()
         src_rest = {b.name: src.matrix_world @ b.matrix_local for b in src.data.bones}
-        align, scale, rotation, residual = _similarity([src_rest[n].translation for n in common],
-                                                       [stored[n] for n in common])
+        align, _scale, rotation, residual = _alignment(arm, src_rest, stored, common)
         rest_scale = {n: m.to_scale() for n, m in src_rest.items()}
         order = sorted(arm.data.bones, key=lambda b: len(b.parent_recursive))
         rest = {b.name: b.matrix_local.copy() for b in arm.data.bones}
@@ -797,6 +991,10 @@ def _binding_list(settings, profile):
     return [settings.binding]
 
 
+def _is_loop(clip_id):
+    return any(w in clip_id.lower() for w in ("idle", "walk", "run", "loop"))
+
+
 def export_animation_library(context, asset, clips, directory, stem, settings, write=True):
     """clips: [(clip_id, action, info)] -> written (or validated) .adm_anim paths."""
     arm = asset.arms[0]
@@ -812,7 +1010,7 @@ def export_animation_library(context, asset, clips, directory, stem, settings, w
             suffix = "_semantic" if binding == "SEMANTIC" else ""
             lib.lib_id = f"unreal@{rules.slug(stem)}{suffix}"
             lib.title = f"{stem} animations" + (" (semantic)" if suffix else "")
-            lib.description = (f"Animations converted from Unreal FBX for {stem}; "
+            lib.description = (f"Animations converted for {stem}; "
                                f"{binding.lower()} binding.")
             lib.language = settings.language
             lib.armature = arm
@@ -834,8 +1032,7 @@ def export_animation_library(context, asset, clips, directory, stem, settings, w
                     mode = "IGNORE"
                 clip.root_motion = mode
                 clip.root_bone = info["root_bone"]
-                lowered = clip_id.lower()
-                clip.loop = "REPEAT" if any(w in lowered for w in ("idle", "walk", "run", "loop")) else "ONCE"
+                clip.loop = "REPEAT" if _is_loop(clip_id) else "ONCE"
             exporter = AnimExporter(context, lib)
             exporter.opts.chunk_codec = settings.chunk_codec
             data, _report = exporter.export()
@@ -856,16 +1053,23 @@ def export_animation_library(context, asset, clips, directory, stem, settings, w
 # batch
 # --------------------------------------------------------------------------------------------------
 def analyze_file(context, path, settings):
-    """Inspect one FBX without changing the file: kind, skeleton, materials and texture matches."""
+    """Inspect one file without changing the scene: kind, size, skeleton, takes, materials and textures."""
     stem = os.path.splitext(os.path.basename(path))[0]
-    settings = settings.for_asset(stem)
-    with IsolatedNames(), Transaction(context):
-        objects = import_fbx(context, path)
+    settings = settings.for_asset(path)
+    with IsolatedNames(), Transaction(context) as transaction:
+        objects = import_file(context, path)
         arms = [o for o in objects if o.type == "ARMATURE"]
-        meshes = [o for o in objects if o.type == "MESH"]
-        actions = any(o.animation_data and o.animation_data.action for o in objects)
-        kind = "MODEL" if meshes else "ANIMATION" if arms and actions else "EMPTY"
-        info = {"path": path, "stem": stem, "kind": kind, "animated": actions, "skeletons": [], "materials": {}}
+        meshes = [o for o in objects if o.type == "MESH" and o.data.vertices]
+        actions = transaction.created("actions")
+        takes = armature_takes(arms[0], actions) if arms else []
+        if meshes:  # a single key is only a stored pose
+            takes = [t for t in takes if t[0].frame_range[1] - t[0].frame_range[0] > 0.5]
+        kind = "MODEL" if meshes else "ANIMATION" if takes else "EMPTY"
+        size = dimensions(meshes)
+        info = {"path": path, "stem": stem, "kind": kind, "animated": bool(takes), "skeletons": [],
+                "takes": [t[0].name for t in takes], "modified": os.path.getmtime(path),
+                "object_animation": bool(actions) and not takes and not arms,
+                "has_uv": any(m.data.uv_layers for m in meshes), "materials": {}}
         for arm in arms:
             parents = _bone_parents(arm)
             names = list(parents)
@@ -877,12 +1081,11 @@ def analyze_file(context, path, settings):
                 "mapped_roles": len(mapping), "parents": parents, "roles": mapping,
                 "mirrored": detect_mirrored(heads, parents, mapping),
                 "arm_angle": None if angle is None else round(angle, 1), "pose": classify_pose(angle)})
+        info["size"] = [round(v, 4) for v in size]
+        info["auto_scale"] = size_correction(path, size, max((s["mapped_roles"] for s in info["skeletons"]),
+                                                             default=0))
         if meshes:
-            materials = []
-            for mesh in meshes:
-                for slot in mesh.material_slots:
-                    if slot.material and slot.material not in materials:
-                        materials.append(slot.material)
+            materials, info["had_materials"] = mesh_materials(path, meshes)
             info["materials"] = detect_textures(path, materials, settings)
     return info
 
@@ -893,19 +1096,29 @@ def _output_dir(output_dir, path, root):
 
 
 def assign_animations(models, animations, settings, report):
-    """Map animation analyses to model analyses: {model path: [(anim info, clip id)]}."""
+    """Map animation analyses to model analyses: {model path: [(anim info, clip id, take name or None)]}."""
     assigned = {}
-    stems = [m["stem"] for m in models]
     for anim in animations:
         anim_parents = anim["skeletons"][0]["parents"] if anim["skeletons"] else {}
         compatible = [m for m in models if m["skeletons"]
                       and rig_compatibility(anim_parents, m["skeletons"][0]["parents"]) >= 0.95]
-        wanted = settings.for_asset(anim["stem"]).anim_target
-        model_stem, clip = rules.match_animation(anim["stem"], [wanted] if wanted else stems)
-        target = next((m for m in compatible if m["stem"] == (wanted or model_stem)), None)
-        if target is None and not wanted and len(compatible) == 1:
-            target = compatible[0]
-            clip = rules.strip_prefix(anim["stem"])
+        wanted = settings.for_asset(anim["path"]).anim_target
+        clip = rules.strip_prefix(anim["stem"])
+        if anim["kind"] == "MODEL" and not wanted:
+            target, clip = anim, "clip"
+        elif wanted:
+            target = next((m for m in compatible if wanted in (m["path"], m["stem"])), None)
+            clip = rules.match_animation(anim["stem"], [os.path.splitext(os.path.basename(wanted))[0]])[1]
+        else:
+            folder = os.path.dirname(anim["path"])
+            near = [m for m in compatible if os.path.dirname(m["path"]) == folder]
+            stem, name = rules.match_animation(anim["stem"], [m["stem"] for m in compatible])
+            named = [m for m in compatible if m["stem"] == stem]
+            target = next((m for m in named if m in near), named[0] if named else None)
+            if target is not None:
+                clip = name
+            elif len(compatible) == 1 or (compatible and settings.auto_target):
+                target = (near or compatible)[0]
         if target is None:
             reason = ("no compatible skeleton in this batch" if not compatible else
                       f"ambiguous: {len(compatible)} compatible rigs "
@@ -913,12 +1126,17 @@ def assign_animations(models, animations, settings, report):
             report["unassigned_animations"].append({"source": anim["path"], "reason": reason})
             continue
         entries = assigned.setdefault(target["path"], [])
-        clip_id = base = rules.slug(clip, "clip")
-        taken = {c for _a, c in entries}
-        index = 2
-        while clip_id in taken:
-            clip_id, index = f"{base}_{index}", index + 1
-        entries.append((anim, clip_id))
+        takes = anim.get("takes") or [None]
+        for take in takes:
+            name = rules.take_name(take) if take and (len(takes) > 1 or anim["kind"] == "MODEL") else ""
+            if name and anim["kind"] != "MODEL":
+                name = f"{clip}_{name}"
+            clip_id = base = rules.slug(name or clip, "clip")
+            taken = {entry[1] for entry in entries}
+            index = 2
+            while clip_id in taken:
+                clip_id, index = f"{base}_{index}", index + 1
+            entries.append((anim, clip_id, take if len(takes) > 1 else None))
     return assigned
 
 
@@ -931,7 +1149,7 @@ def _describe(exc):
 def process_model(context, info, clips, directory, settings, write=True):
     """Convert, export and (optionally) build the animation library for one model; rolls back after."""
     path, stem = info["path"], info["stem"]
-    asset_settings = settings.for_asset(stem)
+    asset_settings = settings.for_asset(path)
     report = _new_report(path)
     target = os.path.join(directory, stem + ".adm")
     if write and not asset_settings.overwrite and os.path.exists(target):
@@ -946,11 +1164,11 @@ def process_model(context, info, clips, directory, settings, write=True):
                 if not asset.arms:
                     raise IntakeError("animations assigned to a model without a skeleton")
                 baked = []
-                for anim, clip_id in clips:
-                    anim_settings = settings.for_asset(anim["stem"])
+                for anim, clip_id, take in clips:
+                    anim_settings = settings.for_asset(anim["path"])
                     try:
                         action, anim_info = bake_animation(context, asset.arms[0], anim["path"], clip_id,
-                                                           anim_settings)
+                                                           anim_settings, take)
                     except IntakeError as exc:
                         report["errors"].append(f"{os.path.basename(anim['path'])}: {exc}")
                         continue
@@ -972,39 +1190,63 @@ def process_model(context, info, clips, directory, settings, write=True):
     return report
 
 
-def run_batch(context, inputs, output_dir, settings, write=True, progress=None, files=None):
-    """Convert every FBX in ``inputs`` (or the [(path, root)] ``files``); returns a JSON-serialisable report
-    that is also written to the output directory."""
-    output_dir = os.path.abspath(output_dir)
-    files = discover_fbx(inputs) if files is None else files
-    if not files:
-        raise IntakeError("no FBX files found")
-    report = {"settings": settings.as_dict(), "dry_run": not write, "assets": [], "unassigned_animations": []}
-    roots = dict(files)
-    analyses = []
+def analyze_all(context, files, settings, analyses, failures):
+    """Generator: analyse every file into ``analyses`` {path: info} or ``failures`` {path: message}.
+
+    Yields (done, total, text) before each file, so callers can show progress or stop.
+    """
     for index, (path, _root) in enumerate(files):
-        if progress:
-            progress(index, len(files) * 2, f"Analyzing {os.path.basename(path)}")
+        yield index, len(files), f"Looking at {os.path.basename(path)}"
         try:
-            analyses.append(analyze_file(context, path, settings))
+            analyses[path] = analyze_file(context, path, settings)
         except Exception as exc:
+            failures[path] = f"{type(exc).__name__}: {exc}"
+
+
+def output_directories(files, output_dir):
+    """{path: directory} mirroring the input folders; equal names from different inputs stay apart."""
+    result, taken = {}, set()
+    for path, root in files:
+        stem = os.path.splitext(os.path.basename(path))[0]
+        base = directory = _output_dir(output_dir, path, root)
+        index = 1
+        while os.path.normcase(os.path.join(directory, stem)) in taken:
+            name = os.path.basename(root) or "models"
+            directory = os.path.join(base, name if index == 1 else f"{name}_{index}")
+            index += 1
+        taken.add(os.path.normcase(os.path.join(directory, stem)))
+        result[path] = directory
+    return result
+
+
+def batch(context, files, output_dir, settings, write=True, analyses=None):
+    """Generator converting [(path, root)] files; yields (done, total, text), returns the report.
+
+    The scene is unchanged at every yield. ``analyses`` may hold earlier analyze_file() results.
+    """
+    output_dir = os.path.abspath(output_dir)
+    report = {"settings": settings.as_dict(), "dry_run": not write, "assets": [], "unassigned_animations": []}
+    known = {path: info for path, info in (analyses or {}).items()
+             if os.path.isfile(path) and info.get("modified") == os.path.getmtime(path)}
+    pending = [f for f in files if f[0] not in known]
+    failures = {}
+    for done, _total, text in analyze_all(context, pending, settings, known, failures):
+        yield done, len(pending) + len(files), text
+    for path, _root in files:
+        error = failures.get(path) or ("no mesh and no animation in file" if known[path]["kind"] == "EMPTY" else "")
+        if error:
             failed = _new_report(path)
-            failed.update(status="FAILED", errors=[f"{type(exc).__name__}: {exc}"])
+            failed.update(status="FAILED", errors=[error])
             report["assets"].append(failed)
-    models = [a for a in analyses if a["kind"] == "MODEL"]
-    animations = [a for a in analyses if a["kind"] == "ANIMATION" or (a["kind"] == "MODEL" and a["animated"])]
-    for info in analyses:
-        if info["kind"] == "EMPTY":
-            failed = _new_report(info["path"])
-            failed.update(status="FAILED", errors=["no mesh and no animation in file"])
-            report["assets"].append(failed)
+    infos = [known[path] for path, _root in files if path in known]
+    models = [a for a in infos if a["kind"] == "MODEL"]
+    animations = [a for a in infos if a["kind"] == "ANIMATION" or (a["kind"] == "MODEL" and a["animated"])]
     assigned = assign_animations(models, animations, settings, report) if settings.animations else {}
+    directories = output_directories(files, output_dir)
     for index, info in enumerate(models):
-        if progress:
-            progress(len(files) + index, len(files) + len(models), f"Converting {info['stem']}")
-        directory = _output_dir(output_dir, info["path"], roots[info["path"]])
-        report["assets"].append(process_model(context, info, assigned.get(info["path"], []), directory,
-                                              settings, write=write))
+        yield len(pending) + index, len(pending) + len(models), f"Converting {info['stem']}"
+        report["assets"].append(process_model(context, info, assigned.get(info["path"], []),
+                                              directories[info["path"]], settings, write=write))
     counts = {}
     for asset in report["assets"]:
         counts[asset["status"]] = counts.get(asset["status"], 0) + 1
@@ -1014,6 +1256,22 @@ def run_batch(context, inputs, output_dir, settings, write=True, progress=None, 
         with open(os.path.join(output_dir, REPORT_NAME), "w", encoding="utf-8") as fh:
             json.dump(report, fh, indent=2, default=_json_default)
     return report
+
+
+def run_batch(context, inputs, output_dir, settings, write=True, progress=None, files=None, formats=None):
+    """Convert every model in ``inputs`` (or the [(path, root)] ``files``); returns a JSON-serialisable
+    report that is also written to the output directory."""
+    files = discover(inputs, formats).files if files is None else files
+    if not files:
+        raise IntakeError("no model files found")
+    steps = batch(context, files, output_dir, settings, write)
+    while True:
+        try:
+            step = next(steps)
+        except StopIteration as finished:
+            return finished.value
+        if progress:
+            progress(*step)
 
 
 def _json_default(value):

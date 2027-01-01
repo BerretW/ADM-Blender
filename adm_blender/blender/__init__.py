@@ -4,8 +4,8 @@ import bpy
 from bpy.app.handlers import persistent
 from contextlib import ExitStack
 
-from . import (file_io, humanoid_wizard, lod_gen, material_anim, operators, props, shader_harness,
-               skeleton_ops, ui, unreal_wizard, vertex_colors)
+from . import (file_io, humanoid_wizard, import_wizard, lod_gen, material_anim, operators, props,
+               shader_harness, skeleton_ops, ui, vertex_colors)
 
 CLASSES = (
     operators.CLASSES + shader_harness.CLASSES + skeleton_ops.CLASSES + vertex_colors.CLASSES + lod_gen.CLASSES
@@ -39,8 +39,8 @@ def register():
         rollback.callback(ui.unregister)
         vertex_colors.register()
         rollback.callback(vertex_colors.unregister)
-        unreal_wizard.register()
-        rollback.callback(unreal_wizard.unregister)
+        import_wizard.register()
+        rollback.callback(import_wizard.unregister)
         material_anim.register_animation_preview_handler()
         rollback.callback(material_anim.unregister_animation_preview_handler)
         bpy.app.handlers.load_post.append(_load_post)
@@ -55,7 +55,7 @@ def register():
 
 def unregister():
     material_anim.unregister_animation_preview_handler()
-    unreal_wizard.unregister()
+    import_wizard.unregister()
     vertex_colors.unregister()
     if _load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_load_post)

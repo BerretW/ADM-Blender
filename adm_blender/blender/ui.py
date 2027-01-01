@@ -526,6 +526,9 @@ class ADM_PT_tools(_Side, bpy.types.Panel):
     def draw(self, context):
         lay = self.layout
         wm = context.window_manager.adm
+        col = lay.column()
+        col.scale_y = 1.4
+        col.operator("adm.import_open_wizard", icon="IMPORT")
         box = lay.box()
         box.label(text="Create", icon="ADD")
         col = box.column(align=True)

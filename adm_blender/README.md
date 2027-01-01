@@ -228,35 +228,54 @@ provide an ordinary `mount.root` attachment for frame composition. Slot compatib
 weapon animation and equipment fit remain engine responsibilities. See the
 [socket contract](../adm-standard/extensions/ADM_humanoid_sockets_v1.md).
 
-### Unreal FBX → ADM import wizard
+### Import any model (guided)
 
-*3D View › Sidebar › ADM Unreal* (also *File › Import › Unreal FBX → ADM Wizard*) converts Unreal
-game assets in six steps: **Models** (files or whole folders), **Textures** (detected maps, editable
-per material), **Skeleton** (analysis and animation targets), **Conversion** (settings and per-asset
-overrides), **Validate** (dry run with full model validation) and **Export**. *Import for Review*
-opens one converted asset in the scene, so it can be edited and exported with the normal ADM tools.
-Source FBX and texture files are never modified. A failed asset is rolled back and reported; the
-other assets continue. The export writes `unreal_import_report.json` to the output folder.
-`.uasset` files aren't supported.
+For FBX, glTF/GLB, USD, OBJ, PLY and STL files from any source, including whole Unreal asset folders.
+No knowledge of ADM is needed. Start in any of these ways:
 
-- **Models:** one ADM Model Root per file, metres and ADM axes (unit scale baked into the data),
-  bone names and hierarchy kept, twist/IK/helper/face bones kept. A character facing the wrong way is
-  rotated 180 degrees.
-- **Skeletons:** UE4 and UE5 mannequin names map to `humanoid.vrm1`; otherwise the rig is exported as
+- *3D View › Sidebar › ADM Import*, then **Choose Models**, or **Import Any Model** at the top of the
+  *ADM* tab;
+- *File › Import › Any Model to ADM (guided)*;
+- drag model files into the 3D view.
+
+1. **Choose** files or a folder. Everything is analysed at once: size, orientation, skeleton, pose,
+   animations and textures.
+2. **Check** the list. A tick is ready, a question mark is worth a look, a cross can't be converted.
+   Each model says in plain words what it is and what will be done with it. Problems come with a button
+   that fixes them where possible, such as *Choose Texture*, *Turn Around* or *Flip Relief*. Nothing has
+   to be fixed before converting.
+3. **Convert.** The result lists what was saved, what wasn't and why, and **Show in Scene** opens a
+   converted model. Esc stops a running step.
+
+Files are saved next to the source in `<folder>_ADM` unless you choose another folder. Source files are
+never modified. A failed model is rolled back and reported; the others continue. The folder also gets
+`unreal_import_report.json`. Files that can't be read, such as `.uasset`, `.blend` or `.max`, are named
+with instructions for getting them into a supported format.
+
+**All Settings** holds every option and per-model override, including texture maps per material,
+channel order of packed textures and animation targets. What is decided automatically:
+
+- **Models:** one ADM Model Root per file, metres and ADM axes (unit scale baked into the data), bone
+  names and hierarchy kept, twist/IK/helper/face bones kept. A character facing the wrong way is rotated
+  180 degrees. Obvious unit mistakes (a character 180 m tall) are corrected and reported.
+- **Skeletons:** UE4, UE5, Mixamo, VRM and Blender bone names map to `humanoid.vrm1`; otherwise the rig is exported as
   `generic.v1` and the report says why. Bone tails are re-aimed for display; ADM joint frames are kept.
   Weights are limited to 4 per vertex and normalized.
-- **Pose:** the default keeps the source bind pose, so an A-pose character is `generic.v1`. Choose
-  **T-pose** to rebind it into the ADM reference pose (new bind pose and `rigId`) and get
-  `humanoid.vrm1`. Rigidly skinned vertices stay exact; blended joint areas can differ by some
-  millimetres from the source when animated, which is inherent to linear blend skinning.
-- **Textures:** matched by material and model name: BaseColor/BC/Albedo/Diffuse, Normal/N,
-  Roughness, Metallic, AO, Emissive, Opacity and packed RM/ORM/ARM/RMA/MRA/RME. Normal maps are
-  treated as DirectX and converted to OpenGL unless you choose otherwise. Ambiguous or missing maps
-  are reported (strict mode fails the asset). Materials without a match keep the FBX values.
-- **Animations:** animation FBX files are matched to a compatible skeleton and written as `.adm_anim`
-  libraries: `<model>.adm_anim` (`EXACT`) and, for humanoids, `<model>_semantic.adm_anim`
-  (`SEMANTIC`). Root motion extraction applies to the semantic library; ADM 1.0 exact libraries keep
-  travel on the root bone.
+- **Pose:** the wizard rebinds an A-pose character into the ADM reference T-pose (new bind pose and
+  `rigId`) to get `humanoid.vrm1`; *Keep Arms Down* keeps the source bind pose and exports `generic.v1`.
+  The command line keeps the source pose unless `--pose tpose` is given. Rigidly skinned vertices stay
+  exact; blended joint areas can differ by some millimetres from the source when animated, which is
+  inherent to linear blend skinning.
+- **Textures:** matched by material and model name: BaseColor/BC/Albedo/Diffuse, Normal/N, Roughness,
+  Metallic, AO, Emissive, Opacity and packed RM/ORM/ARM/RMA/MRA/RME. The normal map type (DirectX or
+  OpenGL) is detected from the image and converted to OpenGL; if the image doesn't show it, other maps
+  in the folder decide, then DirectX for FBX and OpenGL for other formats. Embedded textures are used
+  when no files match. Ambiguous or missing maps are reported (strict mode fails the asset). Materials
+  without a match keep the values from the file.
+- **Animations:** animation files are matched to a compatible skeleton and written as `.adm_anim`
+  libraries: `<model>.adm_anim` (`EXACT`) and, for humanoids, `<model>_semantic.adm_anim` (`SEMANTIC`).
+  Root motion extraction applies to the semantic library; ADM 1.0 exact libraries keep travel on the
+  root bone.
 
 #### Headless batch conversion
 
@@ -273,8 +292,9 @@ blender -b --factory-startup --python-exit-code 1 --python .workspace/adm_blende
 ```
 
 The exit code is `0` on success, `1` if any asset failed and `2` for invalid arguments. `--dry-run`
-validates without writing ADM files; `--help` lists all options. `--config settings.json` accepts the
-same settings, plus per-file overrides keyed by file name without extension:
+validates without writing ADM files; `--formats all` also reads the other model formats from folders
+(the default is FBX only); `--scale` overrides the detected size; `--help` lists all options. `--config
+settings.json` accepts the same settings, plus per-file overrides keyed by file name without extension:
 
 ```json
 {
