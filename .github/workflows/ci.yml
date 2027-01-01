@@ -1,0 +1,79 @@
+name: Product CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  blender:
+    name: Blender 5.2.4 headless
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BLENDER_VERSION: 5.2.4
+      BLENDER_SHA256: 2fd14c50987426897ba60237ee996edf2b4151f4b1a72a460ca20be58c1d2d86
+    defaults:
+      run:
+        working-directory: .workspace
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Prepare pinned integration workspace
+        working-directory: .
+        run: python tools/prepare_workspace.py
+      - name: Download and verify Blender
+        shell: bash
+        run: |
+          archive="$RUNNER_TEMP/blender.tar.xz"
+          downloaded=false
+          for url in \
+            "https://download.blender.org/release/Blender5.2/blender-${BLENDER_VERSION}-linux-x64.tar.xz" \
+            "https://mirror.clarkson.edu/blender/release/Blender5.2/blender-${BLENDER_VERSION}-linux-x64.tar.xz" \
+            "https://mirrors.dotsrc.org/blender/release/Blender5.2/blender-${BLENDER_VERSION}-linux-x64.tar.xz"; do
+            echo "Trying $url"
+            if curl --fail --location --retry 2 --retry-all-errors --retry-delay 2 \
+              "$url" --output "$archive"; then
+              if printf '%s  %s\n' "$BLENDER_SHA256" "$archive" | sha256sum --check --strict; then
+                downloaded=true
+                break
+              fi
+              echo "Checksum mismatch from $url" >&2
+            else
+              echo "Download failed from $url" >&2
+            fi
+          done
+          if [[ "$downloaded" != true ]]; then
+            echo "No Blender 5.2.4 source passed the pinned SHA-256 check" >&2
+            exit 1
+          fi
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/blender-${BLENDER_VERSION}-linux-x64" >> "$GITHUB_PATH"
+      - name: Run Blender headless integration tests
+        shell: bash
+        run: |
+          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_shader_preview.py
+          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_shader_profiles.py
+          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_interactive_blender.py
+          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_workflow.py
+          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_terrain_workflow.py
+          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_component_animation_blender.py
+          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_lod_generator.py
+          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_fixtures.py
+          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_import_transaction_blender.py
+          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_export_transaction.py
+          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_shader_harness.py
+          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_material_slots.py
+          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_texture_formats.py
+          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_skeleton_blender.py
+          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_mixamo_animation_blender.py
+          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_bvh_blender.py
+          blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python adm_blender/tests/test_external_assets_blender.py
+          blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python adm_blender/tests/test_external_catalog_blender.py
+          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/build_material_test_scene.py -- "$RUNNER_TEMP/ADM_Color1_V2_Material_Test_Scene.blend"
+          test -s "$RUNNER_TEMP/ADM_Color1_V2_Material_Test_Scene.blend"
