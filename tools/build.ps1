@@ -471,6 +471,7 @@ try {
         "test_component_animation_blender.py",
         "test_mixamo_animation_blender.py",
         "test_bvh_blender.py",
+        "test_unreal_intake_blender.py",
         "test_external_assets_blender.py",
         "test_external_catalog_blender.py"
     )
