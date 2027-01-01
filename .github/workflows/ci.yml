@@ -73,6 +73,7 @@ jobs:
           blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_skeleton_blender.py
           blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_mixamo_animation_blender.py
           blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_bvh_blender.py
+          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_unreal_intake_blender.py
           blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python adm_blender/tests/test_external_assets_blender.py
           blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python adm_blender/tests/test_external_catalog_blender.py
           blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/build_material_test_scene.py -- "$RUNNER_TEMP/ADM_Color1_V2_Material_Test_Scene.blend"

@@ -8,7 +8,7 @@ __pycache__/
 .mypy_cache/
 .coverage
 htmlcov/
-
+ExampleData/
 # Extension packages and build output (keep ADM reference fixtures tracked)
 dist/
 build/

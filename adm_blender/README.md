@@ -228,6 +228,66 @@ provide an ordinary `mount.root` attachment for frame composition. Slot compatib
 weapon animation and equipment fit remain engine responsibilities. See the
 [socket contract](../adm-standard/extensions/ADM_humanoid_sockets_v1.md).
 
+### Unreal FBX → ADM import wizard
+
+*3D View › Sidebar › ADM Unreal* (also *File › Import › Unreal FBX → ADM Wizard*) converts Unreal
+game assets in six steps: **Models** (files or whole folders), **Textures** (detected maps, editable
+per material), **Skeleton** (analysis and animation targets), **Conversion** (settings and per-asset
+overrides), **Validate** (dry run with full model validation) and **Export**. *Import for Review*
+opens one converted asset in the scene, so it can be edited and exported with the normal ADM tools.
+Source FBX and texture files are never modified. A failed asset is rolled back and reported; the
+other assets continue. The export writes `unreal_import_report.json` to the output folder.
+`.uasset` files aren't supported.
+
+- **Models:** one ADM Model Root per file, metres and ADM axes (unit scale baked into the data),
+  bone names and hierarchy kept, twist/IK/helper/face bones kept. A character facing the wrong way is
+  rotated 180 degrees.
+- **Skeletons:** UE4 and UE5 mannequin names map to `humanoid.vrm1`; otherwise the rig is exported as
+  `generic.v1` and the report says why. Bone tails are re-aimed for display; ADM joint frames are kept.
+  Weights are limited to 4 per vertex and normalized.
+- **Pose:** the default keeps the source bind pose, so an A-pose character is `generic.v1`. Choose
+  **T-pose** to rebind it into the ADM reference pose (new bind pose and `rigId`) and get
+  `humanoid.vrm1`. Rigidly skinned vertices stay exact; blended joint areas can differ by some
+  millimetres from the source when animated, which is inherent to linear blend skinning.
+- **Textures:** matched by material and model name: BaseColor/BC/Albedo/Diffuse, Normal/N,
+  Roughness, Metallic, AO, Emissive, Opacity and packed RM/ORM/ARM/RMA/MRA/RME. Normal maps are
+  treated as DirectX and converted to OpenGL unless you choose otherwise. Ambiguous or missing maps
+  are reported (strict mode fails the asset). Materials without a match keep the FBX values.
+- **Animations:** animation FBX files are matched to a compatible skeleton and written as `.adm_anim`
+  libraries: `<model>.adm_anim` (`EXACT`) and, for humanoids, `<model>_semantic.adm_anim`
+  (`SEMANTIC`). Root motion extraction applies to the semantic library; ADM 1.0 exact libraries keep
+  travel on the root bone.
+
+#### Headless batch conversion
+
+With the extension installed:
+
+```
+blender -b --command adm_unreal_convert --input D:\Assets --output D:\ADM --pose tpose
+```
+
+From a prepared workspace (`python tools/prepare_workspace.py`):
+
+```
+blender -b --factory-startup --python-exit-code 1 --python .workspace/adm_blender/unreal_batch.py -- --input D:\Assets --output D:\ADM
+```
+
+The exit code is `0` on success, `1` if any asset failed and `2` for invalid arguments. `--dry-run`
+validates without writing ADM files; `--help` lists all options. `--config settings.json` accepts the
+same settings, plus per-file overrides keyed by file name without extension:
+
+```json
+{
+  "pose": "TPOSE",
+  "packed_layouts": {"rme": "ROUGHNESS,METALLIC,EMISSIVE"},
+  "overrides": {
+    "SKM_Hero": {"normal_convention": "OPENGL",
+                 "materials": {"M_Body": {"BASE": "D:\\Assets\\T_Hero_BC.png"}}},
+    "A_Walk": {"anim_target": "SKM_Hero"}
+  }
+}
+```
+
 ### Material textures (Sollumz-style)
 
 The machine-readable registry contains the original Core 20 profiles, the interactive surface and
