@@ -328,6 +328,13 @@ box with one slot per PBR texture: Base Color, Metallic-Roughness, Normal, Occlu
   **X** removes the texture and keeps the factor values. Texture and UV changes through ADM
   refresh an existing preview automatically; after manually changing nodes or sampler settings,
   use **Refresh Shader Preview**.
+- The line under the current image shows where the texture is stored. A texture from a GLB, a packed
+  `.blend` or an ADM file is *Embedded in the scene*, so other programs cannot open it. **Save as File**
+  writes it to a file you choose, and **Save All Embedded Textures as Files** writes every texture of the
+  material to one folder (tick *All Materials in the Scene* in the file dialog for the whole model).
+  The material then uses the files. Unchanged textures keep their original bytes and format, painted
+  ones become PNG (or EXR for 16/32-bit images), and an existing file is never overwritten: the new one
+  gets a number. After editing the file elsewhere press **Reload**; the folder button opens its location.
 - The slots edit the same node chain the exporter traces, so nothing new is stored in the file.
   Imported or hand-built node setups are shown as *custom node setup*. The slot lists the best
   textures found in that setup (**Use Albedo: …**, ranked by node label/image name and colour space;
