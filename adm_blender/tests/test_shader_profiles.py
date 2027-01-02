@@ -87,7 +87,7 @@ def check_shader_ui(K):
     seen = []
     ui._draw_shader_params(Layout(seen), SimpleNamespace(
         shader="CUSTOM", shader_version=K.SHADER_PROFILE_V2,
-        params=Params(SimpleNamespace(name=name, use=True) for name in custom_names)), schema)
+        params=Params(SimpleNamespace(name=name, use=True, image=None) for name in custom_names)), schema)
     check(len(seen) == len(custom_names) and set(seen) == set(custom_names),
           "custom shader texture and value controls remain visible")
 
@@ -103,8 +103,9 @@ def check_shader_ui(K):
         key = K.SHADER_TERRAIN_4 if kind == "TERRAIN_4" else K.SHADER_TWO_LAYER
         schema = {item["name"]: item for item in K.OFFICIAL_SHADERS[key]}
         values = Params(SimpleNamespace(name=name, use=True, image=None, value_f=0.0) for name in schema)
-        values.get("layer0_metallic_texture").image = object()
-        values.get("layer0_roughness_texture").image = object()
+        embedded = bpy.data.images.new("embedded", 1, 1)
+        values.get("layer0_metallic_texture").image = embedded
+        values.get("layer0_roughness_texture").image = embedded
         layout = Layout([])
         ui._draw_shader_params(layout, SimpleNamespace(shader=kind, shader_version=key[1], params=values), schema)
         check(layout.trace.index(("panel", "adm_shader_blend_tiling"))
@@ -112,6 +113,8 @@ def check_shader_ui(K):
         count = 4 if kind == "TERRAIN_4" else 2
         check([event[2] for event in layout.trace if event[:2] == ("component", "uv_scale")] == list(range(count)),
               f"{kind}: each used tiling component is editable")
+        check(layout.trace.count(("label", "Embedded in the scene")) == 2,
+              f"{kind}: embedded layer textures can be saved as files")
         check(layout.trace.count(("label", "Map has zero effect")) == 2,
               f"{kind}: zero metallic and roughness factors show warnings")
         values.get("layer0_roughness").use = False

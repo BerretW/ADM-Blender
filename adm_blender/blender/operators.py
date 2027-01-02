@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import os
 import re
 import textwrap
 import uuid
@@ -2285,6 +2286,118 @@ class ADM_OT_material_shader_texture_open(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class ADM_OT_image_save_file(bpy.types.Operator):
+    """Write this embedded texture to a file you can edit in any image program.
+The material then uses the file. Existing files are never overwritten"""
+    bl_idname = "adm.image_save_file"
+    bl_label = "Save Texture as File"
+    bl_options = {"REGISTER", "UNDO"}
+
+    image: StringProperty(options={"HIDDEN"})
+    filepath: StringProperty(subtype="FILE_PATH")
+    filter_image: BoolProperty(default=True, options={"HIDDEN", "SKIP_SAVE"})
+    filter_folder: BoolProperty(default=True, options={"HIDDEN", "SKIP_SAVE"})
+
+    def invoke(self, context, event):
+        from .image_files import can_save, suggested_name
+        image = bpy.data.images.get((self.image, None))
+        if image is None or not can_save(image):
+            self.report({"ERROR"}, "This texture cannot be saved as a file")
+            return {"CANCELLED"}
+        try:
+            name = suggested_name(image)
+        except ValueError as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        self.filepath = bpy.path.abspath("//" + name) if bpy.data.is_saved else name
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        from .image_files import save_image_file
+        image = bpy.data.images.get((self.image, None))
+        folder, name = os.path.split(bpy.path.abspath(self.filepath))
+        if image is None or not name:
+            self.report({"ERROR"}, "Choose a file name for the texture")
+            return {"CANCELLED"}
+        try:
+            path = save_image_file(image, folder, name)
+        except (OSError, RuntimeError, ValueError) as e:
+            self.report({"ERROR"}, f"Texture was not saved: {e}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Saved {path}")
+        return {"FINISHED"}
+
+
+class ADM_OT_material_save_textures(bpy.types.Operator):
+    """Write every embedded texture of this material to files you can edit in any image program.
+The materials then use the files. Existing files are never overwritten"""
+    bl_idname = "adm.material_save_textures"
+    bl_label = "Save Textures Here"
+    bl_options = {"REGISTER", "UNDO"}
+
+    directory: StringProperty(subtype="DIR_PATH")
+    all_materials: BoolProperty(name="All Materials in the Scene", default=False, options={"SKIP_SAVE"},
+                                description="Also save the textures of every other material")
+    filter_image: BoolProperty(default=True, options={"HIDDEN", "SKIP_SAVE"})
+    filter_folder: BoolProperty(default=True, options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return _active_material(context) is not None
+
+    def invoke(self, context, event):
+        if bpy.data.is_saved:
+            self.directory = bpy.path.abspath("//")
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        from .image_files import can_save, material_images, save_image_file
+        materials = [_active_material(context)]
+        if self.all_materials:
+            materials += [m for m in bpy.data.materials if m.users and m != materials[0]]
+        images = dict.fromkeys(image for mat in materials for image in material_images(mat) if can_save(image))
+        folder = bpy.path.abspath(self.directory)
+        if not images:
+            self.report({"INFO"}, "There are no embedded textures to save")
+            return {"CANCELLED"}
+        saved, failed = 0, []
+        for image in images:
+            try:
+                save_image_file(image, folder)
+                saved += 1
+            except (OSError, RuntimeError, ValueError) as e:
+                failed.append(f"{image.name}: {e}")
+        if failed:
+            self.report({"WARNING"} if saved else {"ERROR"},
+                        f"Saved {saved} of {len(images)} textures. Not saved: " + "; ".join(failed))
+        else:
+            self.report({"INFO"}, f"Saved {saved} texture(s) to {folder}")
+        return {"FINISHED"} if saved else {"CANCELLED"}
+
+
+class ADM_OT_image_reload_file(bpy.types.Operator):
+    """Load the texture file again after you changed it in another program"""
+    bl_idname = "adm.image_reload_file"
+    bl_label = "Reload Texture"
+    bl_options = {"REGISTER", "UNDO"}
+
+    image: StringProperty(options={"HIDDEN"})
+
+    def execute(self, context):
+        from .image_files import image_file_state
+        image = bpy.data.images.get((self.image, None))
+        if image is None or image_file_state(image) != "FILE":
+            self.report({"ERROR"}, "The texture file was not found")
+            return {"CANCELLED"}
+        image.reload()
+        if not image.size[0]:
+            self.report({"ERROR"}, f"{bpy.path.basename(image.filepath)} cannot be read as an image")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
 class ADM_OT_material_texture_clear(_SlotOp, bpy.types.Operator):
     """Remove the texture from this slot (constant factors are kept)"""
     bl_idname = "adm.material_texture_clear"
@@ -2981,6 +3094,7 @@ CLASSES = (
     ADM_OT_material_refresh_preview,
     ADM_OT_material_generate_mortar_mask, ADM_OT_material_layers_from_pbr,
     ADM_OT_material_texture_open, ADM_OT_material_shader_texture_open,
+    ADM_OT_image_save_file, ADM_OT_material_save_textures, ADM_OT_image_reload_file,
     ADM_OT_material_texture_clear, ADM_OT_material_texture_adopt,
     ADM_OT_material_texture_uv,
     ADM_OT_material_texture_alpha,
