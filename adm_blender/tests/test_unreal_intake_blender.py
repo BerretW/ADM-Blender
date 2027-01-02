@@ -709,6 +709,70 @@ def test_guided_problems(directory):
         bpy.ops.adm.import_reset()
 
 
+def test_scene_isolation():
+    """Analysis must not disturb ongoing authoring; kept previews must not rename existing IDs."""
+    reset_scene()
+    context = bpy.context
+    bpy.ops.mesh.primitive_cube_add()
+    original = context.object
+    original.name = "Existing"
+    original.data.name = "ExistingMesh"
+    material = bpy.data.materials.new("ExistingMaterial")
+    original.data.materials.append(material)
+    bpy.ops.mesh.primitive_cube_add()
+    second = context.object
+    second.select_set(True)
+    original.select_set(True)
+    context.view_layer.objects.active = original
+    context.scene.frame_end = 400
+    context.scene.frame_start = 300
+    context.scene.frame_set(7, subframe=0.25)
+    bpy.ops.object.mode_set(mode="EDIT")
+
+    for fail in (False, True):
+        try:
+            with intake.IsolatedNames(), intake.Transaction(context):
+                bpy.ops.object.mode_set(mode="OBJECT")
+                bpy.ops.mesh.primitive_cube_add()
+                context.object.name = "Existing"
+                context.scene.frame_start = 1
+                context.scene.frame_end = 20
+                context.scene.frame_set(20)
+                if fail:
+                    raise RuntimeError("intentional rollback")
+        except RuntimeError as exc:
+            if not fail or str(exc) != "intentional rollback":
+                raise
+        check(context.object == original and original.mode == "EDIT", "original active object and edit mode restored")
+        check(original.select_get() and second.select_get(), "original multi-object selection restored")
+        check(context.scene.frame_current == 7 and abs(context.scene.frame_subframe - 0.25) < 1e-6,
+              "fractional frame restored")
+        check((context.scene.frame_start, context.scene.frame_end) == (300, 400), "frame range restored")
+        check(original.name == "Existing" and len(bpy.data.objects) == 2, "rollback preserves old objects and names")
+
+    with intake.IsolatedNames(), intake.Transaction(context) as outer:
+        bpy.ops.object.mode_set(mode="OBJECT")
+        bpy.ops.mesh.primitive_cube_add()
+        newcomer = context.object
+        newcomer.name = "Existing"
+        newcomer.data.name = "ExistingMesh"
+        new_material = bpy.data.materials.new("ExistingMaterial")
+        newcomer.data.materials.append(new_material)
+        with intake.Transaction(context):
+            bpy.ops.mesh.primitive_cube_add()
+        check(context.object == newcomer, "nested transaction restores its own active object")
+        outer.keep()
+    check(original.name == "Existing" and original.data.name == "ExistingMesh"
+          and material.name == "ExistingMaterial", "kept preview preserves existing datablock names")
+    check(newcomer.name != original.name and newcomer.data.name != original.data.name
+          and new_material.name != material.name, "incoming colliding datablocks get unique names")
+    check(context.object == original and original.mode == "OBJECT" and len(bpy.data.objects) == 3,
+          "kept preview restores selection context in Object Mode for display")
+    context.scene.frame_start, context.scene.frame_end = 1, 250
+    context.scene.frame_set(1)
+    reset_scene()
+
+
 def test_advice():
     info = {"path": "x.fbx", "kind": "MODEL", "skeletons": [], "size": [0.5, 0.5, 200.0], "auto_scale": 1.0,
             "materials": {}, "has_uv": False}
@@ -722,6 +786,7 @@ def test_advice():
 def main():
     adm_blender.register()
     try:
+        test_scene_isolation()
         test_rules()
         test_advice()
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
