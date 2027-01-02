@@ -375,7 +375,10 @@ CLASSES = (ADM_OT_vertex_colors, ADM_OT_initialize_shader_masks, ADM_OT_tint_pal
 
 
 def register():
+    from . import channel_brush
     with ExitStack() as rollback:
+        channel_brush.register()
+        rollback.callback(channel_brush.unregister)
         bpy.app.handlers.depsgraph_update_post.append(_queue_sync)
         rollback.callback(bpy.app.handlers.depsgraph_update_post.remove, _queue_sync)
         bpy.app.handlers.load_post.append(_load_post)
@@ -385,6 +388,8 @@ def register():
 
 
 def unregister():
+    from . import channel_brush
+    channel_brush.unregister()
     bpy.app.handlers.depsgraph_update_post.remove(_queue_sync)
     bpy.app.handlers.load_post.remove(_load_post)
     if bpy.app.timers.is_registered(sync_control_meshes):
