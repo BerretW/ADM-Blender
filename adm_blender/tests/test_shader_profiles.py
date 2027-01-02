@@ -20,6 +20,33 @@ def check(condition, message):
         FAILS.append(message)
 
 
+def check_material_workspace_routing():
+    from unittest.mock import patch
+    from adm_blender.blender import material_workflow as workflow
+
+    class Layout:
+        def label(self, **_kw):
+            pass
+
+        def row(self, **_kw):
+            return self
+
+        def prop_enum(self, *_a, **_kw):
+            pass
+
+    mat = SimpleNamespace(name="Test", adm=SimpleNamespace(shader_key=lambda: ("adm.core", "1.0.0")),
+                          get=lambda _k, default: default)
+    wm = SimpleNamespace(material_workflow_tab="OVERVIEW")
+    context = SimpleNamespace(window_manager=SimpleNamespace(adm=wm))
+    for page, callback in (("OVERVIEW", "_draw_overview"), ("TEXTURES", "_draw_textures"),
+                           ("SHADER", "_draw_shader"), ("MASKS", "_draw_masks"),
+                           ("ADVANCED", "_draw_advanced")):
+        wm.material_workflow_tab = page
+        with patch.object(workflow, callback) as draw_page:
+            workflow.draw_material(Layout(), context, mat)
+            check(draw_page.call_count == 1, f"Material workspace {page} routes to its authoring panel")
+
+
 def check_shader_ui(K):
     from adm_blender.blender import ui
 
@@ -145,6 +172,7 @@ def main(tmp, selected_profile=None):
 
     if selected_profile is None:
         print("PHASE shader UI", flush=True)
+        check_material_workspace_routing()
         check_shader_ui(K)
     bpy.ops.wm.read_homefile(use_empty=True)
     bpy.ops.mesh.primitive_cube_add(size=1.0)

@@ -433,3 +433,41 @@ def _draw_geometry(lay, mat):
 
 
 
+def _draw_animation(lay, context, mat):
+    clip = _active_clip(context)
+    box = lay.box()
+    box.label(text="Material Animation", icon="ACTION")
+    if clip is None or clip.action is None:
+        box.label(text="Select a clip in ADM > Animation Libraries", icon="INFO")
+        return
+    from .material_anim import material_slots
+    ms, ns = material_slots(clip.action, mat)
+    linked = ms is not None or ns is not None
+    box.label(text=f"Clip '{clip.clip_id}': {'linked' if linked else 'not linked'}",
+              icon="LINKED" if linked else "UNLINKED")
+    row = box.row(align=True)
+    row.operator("adm.material_link_clip", icon="LINKED", text="Link / Bind" if not linked else "Rebind")
+    if linked:
+        row.operator("adm.material_link_clip", icon="UNLINKED", text="Unlink").unlink = True
+        box.label(text="Key BSDF factors → pbrParameter, ADM params → shaderParameter")
+
+
+def _draw_advanced(lay, context, mat):
+    p = mat.adm
+    header, body = lay.panel("adm_material_terrain", default_closed=True)
+    header.label(text="Terrain effects", icon="MESH_GRID")
+    if body is not None:
+        _draw_terrain(body, mat)
+        if p.shader_key() not in K.TERRAIN_CONTROL_MAP_PROFILES:
+            body.label(text="Terrain controls appear for supported profiles or authored extensions", icon="INFO")
+    header, body = lay.panel("adm_material_geometry", default_closed=True)
+    header.label(text="Displacement, parallax and distance LOD", icon="MOD_DISPLACE")
+    if body is not None:
+        _draw_geometry(body, mat)
+    draw_material_system_authoring(lay, mat)
+    draw_material_system_animation(lay, mat)
+    header, body = lay.panel("adm_material_clip", default_closed=True)
+    header.label(text="Material animation", icon="ACTION")
+    if body is not None:
+        _draw_animation(body, context, mat)
+
