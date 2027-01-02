@@ -42,10 +42,18 @@ for side, s in (("Left", -1), ("Right", 1)):
     ]
 
 
+def ci_error(message):
+    """Expose the cause of failed workflow assertions in GitHub job annotations."""
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        escaped = str(message).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::error title=ADM workflow regression::{escaped}", flush=True)
+
+
 def check(cond, msg):
     print(("  ok   " if cond else "  FAIL ") + msg)
     if not cond:
         FAILS.append(msg)
+        ci_error(msg)
 
 
 def errs(rep):
@@ -95,6 +103,7 @@ def test_adm_channel_brush():
     from mathutils import Matrix, Vector
     from adm_blender.blender import channel_brush as brush
 
+    print("== ADM isolated vertex channel brush", flush=True)
     mesh = bpy.data.meshes.new("BrushMesh")
     points = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]
     mesh.from_pydata([(x, y, z) for z in (0.4, -0.4) for x, y in points], [],
@@ -109,11 +118,11 @@ def test_adm_channel_brush():
             attr.data.foreach_set("color", base.ravel())
             for i, channel in enumerate("RGBA"):
                 before = np.empty_like(base)
-                attr.data.foreach_get("color", before.ravel())
+                mesh.color_attributes[name].data.foreach_get("color", before.ravel())
                 snapshot = brush.read_channel(mesh, name, channel)
                 brush.paint_dab(mesh, name, channel, [0, 1, 2], [1.0, 0.5, 0.0], 1.0, 0.5)
                 after = np.empty_like(base)
-                attr.data.foreach_get("color", after.ravel())
+                mesh.color_attributes[name].data.foreach_get("color", after.ravel())
                 other = [j for j in range(4) if j != i]
                 check(np.array_equal(before[:, other], after[:, other]),
                       f"{name}.{channel}: every other channel stays bit-identical")
@@ -121,7 +130,7 @@ def test_adm_channel_brush():
                 expected[:2] += (1.0 - expected[:2]) * [0.5, 0.25]
                 check(np.allclose(after[:, i], expected), f"{name}.{channel}: local weighted brush values")
                 brush.restore_channel(mesh, name, channel, snapshot)
-                attr.data.foreach_get("color", after.ravel())
+                mesh.color_attributes[name].data.foreach_get("color", after.ravel())
                 check(np.array_equal(after, before), f"{name}.{channel}: cancel restores original scalar values")
         check(np.allclose(brush.brush_weights([0, 25, 50, 75, 100], 100, 0.25), [1, 1, 20/27, 7/27, 0]),
               "brush hardness and smooth falloff")
@@ -157,6 +166,9 @@ def test_adm_channel_brush():
     finally:
         bpy.data.objects.remove(obj, do_unlink=True)
         bpy.data.meshes.remove(mesh)
+        # Removing an evaluated object leaves view-layer bases stale until an update.
+        # The following authoring test traverses those bases to set selection.
+        bpy.context.view_layer.update()
 
 
 def test_vertex_color_authoring(tmp):
@@ -954,6 +966,7 @@ if __name__ == "__main__":
             main(tmp)
     except Exception as exc:
         traceback.print_exc()
+        ci_error(traceback.format_exc())
         report = getattr(exc, "report", None)
         if report is not None:
             for issue in report.errors:

@@ -20,6 +20,7 @@ from ..core import skeleton_profiles as SP
 from ..core.rolemap import auto_map
 from . import convert as cv
 from . import rig
+from .intake_transaction import IsolatedNames, Transaction
 from . import unreal_materials as um
 from . import unreal_rules as rules
 from .export_adm import (ExportError, ExportOptions, ModelExporter, compute_rig_id, export_model,
@@ -98,71 +99,6 @@ class Settings:
         data.update(override)
         data["overrides"] = {}
         return Settings(data)
-
-
-# --------------------------------------------------------------------------------------------------
-# isolation and rollback
-# --------------------------------------------------------------------------------------------------
-_COLLECTIONS = ("objects", "meshes", "armatures", "materials", "images", "textures", "actions",
-                "node_groups", "collections", "cameras", "lights", "curves", "worlds")
-
-
-class Transaction:
-    """Removes every datablock created inside the block unless :meth:`keep` was called."""
-
-    def __init__(self, context):
-        self.context = context
-        self.kept = False
-
-    def __enter__(self):
-        self.before = {name: {i.as_pointer() for i in getattr(bpy.data, name)} for name in _COLLECTIONS}
-        scene = self.context.scene
-        self.world = scene.world
-        self.frame = (scene.frame_start, scene.frame_end, scene.frame_current, scene.render.fps,
-                      scene.render.fps_base)
-        return self
-
-    def keep(self):
-        self.kept = True
-
-    def created(self, name):
-        return [i for i in getattr(bpy.data, name) if i.as_pointer() not in self.before[name]]
-
-    def __exit__(self, exc_type, exc, tb):
-        if self.context.object is not None and self.context.object.mode != "OBJECT":
-            bpy.ops.object.mode_set(mode="OBJECT")
-        scene = self.context.scene
-        (scene.frame_start, scene.frame_end, scene.frame_current, scene.render.fps,
-         scene.render.fps_base) = self.frame
-        scene.world = self.world
-        if not self.kept:
-            ids = [i for name in _COLLECTIONS for i in self.created(name)]
-            if ids:
-                bpy.data.batch_remove(ids)
-        return False
-
-
-class IsolatedNames:
-    """Temporarily rename existing datablocks so imported names stay exactly as in the file."""
-
-    def __enter__(self):
-        self.renamed = []
-        index = 0
-        for name in ("objects", "meshes", "armatures", "materials", "actions"):
-            for item in list(getattr(bpy.data, name)):
-                if item.library is None:
-                    self.renamed.append((item, item.name))
-                    item.name = f"__adm_hold_{index}"
-                    index += 1
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        for item, original in self.renamed:
-            try:
-                item.name = original
-            except ReferenceError:
-                pass
-        return False
 
 
 # --------------------------------------------------------------------------------------------------
