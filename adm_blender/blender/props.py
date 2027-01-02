@@ -1423,6 +1423,13 @@ def _vertex_color_preview_update(self, context):
 
 
 class ADMWindowProps(PropertyGroup):
+    material_workflow_tab: EnumProperty(name="Material Workspace", items=[
+        ("OVERVIEW", "Material", "Shader profile, alpha, and PBR factors"),
+        ("TEXTURES", "Textures", "Image sources, PBR slots, shader textures and masks"),
+        ("SHADER", "Shader", "Shader values and layer factors"),
+        ("MASKS", "Vertex Masks", "Vertex controls, channel values and painting"),
+        ("ADVANCED", "Advanced", "Terrain, displacement, material system and animation"),
+    ], default="OVERVIEW")
     vertex_color_layer: EnumProperty(name="Layer", items=[
         ("COLOR_0", "COLOR_0", "Tint / normal strength / reflectivity / wetness"),
         ("COLOR_1", "COLOR_1", "Shader-specific masks for the selected @2.0.0 profile"),

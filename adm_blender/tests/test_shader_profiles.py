@@ -20,6 +20,33 @@ def check(condition, message):
         FAILS.append(message)
 
 
+def check_material_workspace_routing():
+    from unittest.mock import patch
+    from adm_blender.blender import material_workflow as workflow
+
+    class Layout:
+        def label(self, **_kw):
+            pass
+
+        def row(self, **_kw):
+            return self
+
+        def prop_enum(self, *_a, **_kw):
+            pass
+
+    mat = SimpleNamespace(name="Test", adm=SimpleNamespace(shader_key=lambda: ("adm.core", "1.0.0")),
+                          get=lambda _k, default: default)
+    wm = SimpleNamespace(material_workflow_tab="OVERVIEW")
+    context = SimpleNamespace(window_manager=SimpleNamespace(adm=wm))
+    for page, callback in (("OVERVIEW", "_draw_overview"), ("TEXTURES", "_draw_textures"),
+                           ("SHADER", "_draw_shader"), ("MASKS", "_draw_masks"),
+                           ("ADVANCED", "_draw_advanced")):
+        wm.material_workflow_tab = page
+        with patch.object(workflow, callback) as draw_page:
+            workflow.draw_material(Layout(), context, mat)
+            check(draw_page.call_count == 1, f"Material workspace {page} routes to its authoring panel")
+
+
 def check_shader_ui(K):
     from adm_blender.blender import ui
 
@@ -72,6 +99,17 @@ def check_shader_ui(K):
                                schema)
         check(len(seen) == len(names) and set(seen) == set(names),
               f"{kind}@{key[1]}: UI draws each parameter or its channel control once")
+        texture_seen, value_seen = [], []
+        for page, page_seen in (("TEXTURES", texture_seen), ("VALUES", value_seen)):
+            ui._draw_shader_params(Layout(page_seen),
+                                   SimpleNamespace(shader=kind, shader_version=key[1], params=values),
+                                   schema, page=page)
+        check(len(texture_seen + value_seen) == len(names)
+              and set(texture_seen + value_seen) == set(names)
+              and not set(texture_seen) & set(value_seen),
+              f"{kind}@{key[1]}: focused workspaces preserve all controls without duplication")
+        check(all(name in texture_seen for name, param in schema.items() if param.get("type") == "TEXTURE"),
+              f"{kind}@{key[1]}: all texture parameters appear in Textures")
         if kind in ("TWO_LAYER", "TERRAIN_4") or (kind == "LAYERED" and key[1] == K.SHADER_PROFILE_V2):
             layer = groups[0][3]
             check(layer.index("layer0_texture") < layer.index("layer0_normal")
@@ -134,6 +172,7 @@ def main(tmp, selected_profile=None):
 
     if selected_profile is None:
         print("PHASE shader UI", flush=True)
+        check_material_workspace_routing()
         check_shader_ui(K)
     bpy.ops.wm.read_homefile(use_empty=True)
     bpy.ops.mesh.primitive_cube_add(size=1.0)
