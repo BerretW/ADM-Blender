@@ -72,6 +72,17 @@ def check_shader_ui(K):
                                schema)
         check(len(seen) == len(names) and set(seen) == set(names),
               f"{kind}@{key[1]}: UI draws each parameter or its channel control once")
+        texture_seen, value_seen = [], []
+        for page, page_seen in (("TEXTURES", texture_seen), ("VALUES", value_seen)):
+            ui._draw_shader_params(Layout(page_seen),
+                                   SimpleNamespace(shader=kind, shader_version=key[1], params=values),
+                                   schema, page=page)
+        check(len(texture_seen + value_seen) == len(names)
+              and set(texture_seen + value_seen) == set(names)
+              and not set(texture_seen) & set(value_seen),
+              f"{kind}@{key[1]}: focused workspaces preserve all controls without duplication")
+        check(all(name in texture_seen for name, param in schema.items() if param.get("type") == "TEXTURE"),
+              f"{kind}@{key[1]}: all texture parameters appear in Textures")
         if kind in ("TWO_LAYER", "TERRAIN_4") or (kind == "LAYERED" and key[1] == K.SHADER_PROFILE_V2):
             layer = groups[0][3]
             check(layer.index("layer0_texture") < layer.index("layer0_normal")
