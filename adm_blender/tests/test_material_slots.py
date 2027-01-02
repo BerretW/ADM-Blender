@@ -33,6 +33,98 @@ def image(name, rgba, size=4):
     return img
 
 
+def embedded_texture_files(tmp):
+    """Textures embedded in a GLB can be written to files and edited there."""
+    import numpy as np
+    from adm_blender.blender import image_files as F
+    from adm_blender.blender import materials as M
+    from adm_blender.blender.export_adm import ExportOptions, ModelExporter
+
+    print("== embedded textures to files")
+    bpy.ops.wm.read_homefile(use_empty=True)
+    bpy.ops.mesh.primitive_cube_add(size=1.0)
+    mat = bpy.data.materials.new("Wood")
+    bpy.context.active_object.data.materials.append(mat)
+    M.convert_to_adm_material(mat)
+    M.set_slot_image(mat, "BASE_COLOR", image("wood", (0.8, 0.4, 0.2, 1.0)))
+    M.set_slot_image(mat, "NORMAL", image("wood_n", (0.5, 0.5, 1.0, 1.0)))
+    glb = os.path.join(tmp, "wood.glb")
+    bpy.ops.export_scene.gltf(filepath=glb)
+    bpy.ops.wm.read_homefile(use_empty=True)
+    bpy.ops.import_scene.gltf(filepath=glb)
+    cube = next(o for o in bpy.data.objects if o.type == "MESH")
+    bpy.context.view_layer.objects.active = cube
+    mat = cube.active_material
+    bpy.ops.adm.create_model_root(name="Wood")
+    bpy.context.view_layer.objects.active = cube
+    M.convert_to_adm_material(mat)
+    root = bpy.data.objects["Wood"]
+
+    def slot_image(slot):
+        return M.slot_texture_node(mat, slot).image
+
+    def exported():
+        data, report = ModelExporter(bpy.context, root, ExportOptions()).export()
+        return data if report.ok else None
+
+    base, normal = slot_image("BASE_COLOR"), slot_image("NORMAL")
+    check(F.image_file_state(base) == "EMBEDDED" and set(F.material_images(mat)) == {base, normal},
+          "GLB textures are reported as embedded")
+    original, before = bytes(base.packed_file.data), exported()
+    spaces = [i.colorspace_settings.name for i in (base, normal)]
+    folder = os.path.join(tmp, "textures")
+    os.mkdir(folder)
+    taken = os.path.join(folder, base.name + ".png")
+    with open(taken, "wb") as fh:
+        fh.write(b"someone else's file")
+
+    try:
+        result = bpy.ops.adm.image_save_file(image=base.name, filepath=os.path.join(tmp, "missing", "wood.png"))
+    except RuntimeError:
+        result = {"CANCELLED"}
+    check(result == {"CANCELLED"} and F.image_file_state(base) == "EMBEDDED"
+          and bytes(base.packed_file.data) == original, "failed save leaves the embedded texture unchanged")
+
+    check(bpy.ops.adm.material_save_textures(directory=folder) == {"FINISHED"}, "save all textures of a material")
+    path = F.image_path(base)
+    with open(path, "rb") as fh:
+        check(fh.read() == original, "file has the original embedded bytes")
+    with open(taken, "rb") as fh:
+        check(fh.read() == b"someone else's file" and path != taken, "existing file is not overwritten")
+    check([F.image_file_state(i) for i in (base, normal)] == ["FILE", "FILE"], "textures now use the files")
+    check(slot_image("BASE_COLOR") == base and [i.colorspace_settings.name for i in (base, normal)] == spaces,
+          "slots and colour spaces are kept")
+    check(before is not None and exported() == before, "ADM export is identical after saving the textures")
+
+    edited = bpy.data.images.new("edited", 4, 4)
+    edited.pixels = [0.0, 1.0, 0.0, 1.0] * 16
+    edited.file_format = "PNG"
+    edited.save(filepath=path)
+    check(bpy.ops.adm.image_reload_file(image=base.name) == {"FINISHED"}
+          and np.allclose(M.image_pixels(base)[0, 0], (0, 1, 0, 1)), "external edit appears after reload")
+
+    print("== changed and generated textures to files")
+    for name, is_float, colorspace in (("paint", False, "sRGB"), ("paint16", True, "sRGB"),
+                                       ("data16", True, "Non-Color")):
+        img = bpy.data.images.new(name + ".png", 4, 4, alpha=True, float_buffer=is_float)
+        img.colorspace_settings.name = colorspace
+        img.pixels = [0.8, 0.4, 0.2, 0.5] * 16
+        pixels = M.image_pixels(img).copy()
+        saved = F.save_image_file(img, folder)
+        check(os.path.basename(saved) == name + (".exr" if is_float else ".png")
+              and np.allclose(M.image_pixels(img), pixels, atol=1e-3) and F.image_file_state(img) == "FILE",
+              f"{name}: pixels survive saving to a file")
+    img = bpy.data.images["paint.png"]
+    img.pixels = [0.0, 0.0, 1.0, 1.0] * 16
+    check(F.image_file_state(img) == "CHANGED" and F.save_image_file(img, folder).endswith("paint_1.png"),
+          "unsaved edits go to a new file")
+    blank = bpy.data.images.new("blank", 4, 4)
+    F.save_image_file(blank, folder)
+    check(F.image_file_state(blank) == "FILE", "untouched generated image can be saved")
+    os.remove(F.image_path(blank))
+    check(F.image_file_state(blank) == "MISSING" and not F.can_save(blank), "deleted file is reported as missing")
+
+
 def main(tmp):
     from adm_blender.blender import props
 
@@ -416,6 +508,7 @@ def main(tmp):
         check(False, "invalid glass alpha mode rejected on export")
     except ExportError as exc:
         check("requires Alpha Mode BLEND" in str(exc), f"invalid glass alpha mode rejected: {exc}")
+    embedded_texture_files(tmp)
     adm_blender.unregister()
 
 

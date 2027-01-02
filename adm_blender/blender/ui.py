@@ -1064,9 +1064,35 @@ def _uv_layer_names(context):
     return [layer.name for layer in ob.data.uv_layers] if ob is not None and ob.type == "MESH" else []
 
 
+def _draw_image_file(layout, image):
+    """Where the texture is stored, and the way to get it into (or back from) a file."""
+    import os
+    from .image_files import can_save, image_file_state, image_path
+    state = image_file_state(image)
+    if state is None:
+        return
+    row = layout.row(align=True)
+    if state in ("EMBEDDED", "CHANGED"):
+        row.label(text="Embedded in the scene" if state == "EMBEDDED" else "Has unsaved changes", icon="PACKAGE")
+        button = row.row(align=True)
+        button.enabled = can_save(image)
+        button.operator("adm.image_save_file", text="Save as File", icon="FILE_TICK").image = image.name
+        return
+    path = image_path(image)
+    if state == "MISSING":
+        row.alert = True
+        row.label(text=f"File not found: {os.path.basename(path)}", icon="ERROR")
+        return
+    row.label(text=os.path.basename(path), icon="FILE_IMAGE")
+    if image.library is None:
+        row.operator("adm.image_reload_file", text="Reload", icon="FILE_REFRESH").image = image.name
+    row.operator("wm.path_open", text="", icon="FILEBROWSER").filepath = os.path.dirname(path)
+
+
 def draw_texture_slots(lay, context, mat):
     """Sollumz-style texture parameter list for the portable PBR record."""
     from . import materials as M
+    from .image_files import can_save, material_images
     p = mat.adm
     box = lay.box()
     title = "Texture Parameters" if p.shader == "CORE" else "Texture Parameters (portable PBR fallback)"
@@ -1096,6 +1122,7 @@ def draw_texture_slots(lay, context, mat):
         head.operator("adm.material_texture_clear", text="", icon="X").slot = sid
         if node.image is not None:
             col.label(text=f"Current: {node.image.name}", icon="IMAGE_DATA")
+            _draw_image_file(col, node.image)
         col.template_ID(p, "pick_" + sid.lower(), new="image.new", open="image.open")
         if node.image is None:
             col.label(text="Empty slot: pick an image or remove it", icon="ERROR")
@@ -1129,6 +1156,10 @@ def draw_texture_slots(lay, context, mat):
             sub.prop(p, "occlusion_strength", text="Strength")
         elif sid == "EMISSIVE":
             sub.prop(bsdf.inputs["Emission Strength"], "default_value", text="Strength")
+    embedded = sum(can_save(image) for image in material_images(mat))
+    if embedded:
+        box.operator("adm.material_save_textures", icon="FILE_TICK",
+                     text=f"Save All Embedded Textures as Files ({embedded})")
     if uv_names and len(uv_names) < 2:
         box.label(text="UV1 needs a second UV map on the mesh", icon="INFO")
     if any(M.is_preview_node(node) for node in mat.node_tree.nodes):
@@ -1214,6 +1245,8 @@ def _draw_shader_texture(box, p, v, prm, label=None, show_channel_options=False)
     r.prop(v, "tex_coord", text="UV")
     r.operator("adm.material_shader_texture_open", text="", icon="FILE_FOLDER").name = v.name
     c.template_ID(v, "image", new="image.new", open="image.open")
+    if v.image is not None:
+        _draw_image_file(c, v.image)
     if show_channel_options:
         prefix = v.name[:-len("_texture")]
         channel = p.params.get(prefix + "_channel")
